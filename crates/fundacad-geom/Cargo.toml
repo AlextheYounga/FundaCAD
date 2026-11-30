@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 # Vendored bindings (third_party/opencascade-rs). The default `builtin` feature
 # pulls occt-sys from crates.io, which carries the OpenCASCADE 7.8.1 sources and
