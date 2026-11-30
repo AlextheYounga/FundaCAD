@@ -1,72 +1,85 @@
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
+use fundacad_format::container as fundacad_format_container;
 use fundacad_format::fnda::*;
 use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
+use std::fs;
 use std::fs::File;
 use std::io::Cursor;
+use std::iter;
 use std::path::{Path, PathBuf};
+
+fn usize_from_u64(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
 
 type Blake2b128 = Blake2b<U16>;
 
 fn tmpdir(tag: &str) -> PathBuf {
     let mut b = [0u8; 8];
-    getrandom::getrandom(&mut b).unwrap();
-    let d = std::env::temp_dir().join(format!("fundacad_fnda_{tag}_{}", hex(&b)));
-    std::fs::create_dir_all(&d).unwrap();
+    assert!(getrandom::getrandom(&mut b).is_ok(), "obtain test randomness");
+    let d = env::temp_dir().join(format!("fundacad_fnda_{tag}_{}", hex(&b)));
+    assert!(fs::create_dir_all(&d).is_ok(), "create test directory");
     d
 }
 
-fn sample(dir: &Path) -> (PathBuf, String, Vec<u8>) {
+fn sample(dir: &Path) -> Result<(PathBuf, String, Vec<u8>), Box<dyn Error>> {
     let doc = r#"{"version":9,"parameters":{"w":12.5},"features":[{"id":"f1","type":"box","length":10,"width":20,"height":5,"name":"Base"}]}"#;
-    let geometry: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let geometry: Vec<u8> = (0..300_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 13) & u32::from(u8::MAX)).unwrap_or_default())
+        .collect();
     let hash = {
         let mut h = Blake2b128::new();
         h.update(&geometry);
         hex(&h.finalize())
     };
     let blob = dir.join("blob.bin");
-    std::fs::write(&blob, &geometry).unwrap();
+    assert!(fs::write(&blob, &geometry).is_ok(), "write test fixture");
     let blobs = BTreeMap::from([(hash, blob)]);
     let meshes = BTreeMap::new();
-    let info = json_to_cbor(r#"{"app":"test"}"#).unwrap();
-    let cbor = json_to_cbor(doc).unwrap();
+    let info = json_to_cbor(r#"{"app":"test"}"#)?;
+    let cbor = json_to_cbor(doc)?;
     let path = dir.join("part.funda");
-    let mut file = File::create(&path).unwrap();
-    write(&mut file, &document_sections(&info, &cbor, &blobs, &meshes, &[])).unwrap();
-    (path, doc.to_string(), geometry)
+    let mut file = File::create(&path)?;
+    write(&mut file, &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &meshes, carried: &[] }))?;
+    Ok((path, doc.to_string(), geometry))
 }
 
-fn same_json(a: &str, b: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(a).unwrap() == serde_json::from_str::<serde_json::Value>(b).unwrap()
+fn same_json(a: &str, b: &str) -> Result<bool, serde_json::Error> {
+    Ok(serde_json::from_str::<serde_json::Value>(a)? == serde_json::from_str::<serde_json::Value>(b)?)
 }
 
 #[test]
-fn round_trips_the_document_and_its_geometry() {
+fn round_trips_the_document_and_its_geometry() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("roundtrip");
-    let (path, doc, geometry) = sample(&dir);
+    let (path, doc, geometry) = sample(&dir)?;
     assert!(looks_like_fnda(&path));
     let blobs = dir.join("blobs");
     let opened = read_file(&path, &blobs, None).unwrap();
-    assert!(same_json(&opened.document_json, &doc));
+    assert!(same_json(&opened.document_json, &doc)?);
     assert_eq!(opened.report, RepairReport::default());
-    let blob = std::fs::read_dir(&blobs).unwrap().next().unwrap().unwrap().path();
-    assert_eq!(std::fs::read(blob).unwrap(), geometry);
+    let blob = fs::read_dir(&blobs).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read(blob).unwrap(), geometry);
+    Ok(())
 }
 
 #[test]
-fn is_not_json_on_disk() {
+fn is_not_json_on_disk() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("binary");
-    let (path, _, _) = sample(&dir);
-    let bytes = std::fs::read(&path).unwrap();
+    let (path, _, _) = sample(&dir)?;
+    let bytes = fs::read(&path).unwrap();
     assert_eq!(&bytes[0..8], MAGIC);
     assert!(!bytes.windows(9).any(|w| w == br#""features""#));
+    Ok(())
 }
 
 #[test]
-fn repairs_damaged_shards_from_parity() {
+fn repairs_damaged_shards_from_parity() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("repair");
-    let (path, doc, geometry) = sample(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let (path, doc, geometry) = sample(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
     let mut report = RepairReport::default();
     let entries = read_index(&mut File::open(&path).unwrap(), &mut report).unwrap();
     // Scribble over two shards of the document and three of the geometry.
@@ -80,81 +93,86 @@ fn repairs_damaged_shards_from_parity() {
             &[]
         };
         for &i in hits {
-            let at = e.offset as usize + i * size + 17;
+            let at = usize_from_u64(e.offset) + i * size + 17;
             for b in &mut bytes[at..at + 40] {
                 *b ^= 0xA5;
             }
         }
     }
-    std::fs::write(&path, &bytes).unwrap();
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
     let blobs = dir.join("blobs");
     let opened = read_file(&path, &blobs, None).unwrap();
-    assert!(same_json(&opened.document_json, &doc));
+    assert!(same_json(&opened.document_json, &doc)?);
     assert!(opened.report.repaired_shards >= 3, "{:?}", opened.report);
-    let blob = std::fs::read_dir(&blobs).unwrap().next().unwrap().unwrap().path();
-    assert_eq!(std::fs::read(blob).unwrap(), geometry);
+    let blob = fs::read_dir(&blobs).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read(blob).unwrap(), geometry);
+    Ok(())
 }
 
 #[test]
-fn survives_a_destroyed_header_through_the_trailer_and_backup_table() {
+fn survives_a_destroyed_header_through_the_trailer_and_backup_table() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("header");
-    let (path, doc, _) = sample(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
-    for b in &mut bytes[0..HEADER_LEN as usize] {
+    let (path, doc, _) = sample(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
+    for b in &mut bytes[0..64] {
         *b = 0;
     }
-    std::fs::write(&path, &bytes).unwrap();
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
     let opened = read_file(&path, &dir.join("blobs"), None).unwrap();
-    assert!(same_json(&opened.document_json, &doc));
+    assert!(same_json(&opened.document_json, &doc)?);
     assert!(opened.report.used_backup_index);
     assert!(looks_like_fnda(&path), "known by its trailer");
-    let app = fundacad_format::container::open_document_full(&path, &dir.join("blobs_app"), None).unwrap();
-    assert!(same_json(&app.document, &doc) && app.report.used_backup_index);
+    let app = fundacad_format_container::open_document_full(&path, &dir.join("blobs_app"), None).unwrap();
+    assert!(same_json(&app.document, &doc)? && app.report.used_backup_index);
+    Ok(())
 }
 
 #[test]
-fn only_a_whole_header_or_trailer_makes_a_file_binary() {
+fn only_a_whole_header_or_trailer_makes_a_file_binary() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("magic");
-    let (path, _, _) = sample(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let (path, _, _) = sample(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
     bytes[0] ^= 1;
     let n = bytes.len();
     bytes[n - 10] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
     assert!(!looks_like_fnda(&path));
     let short = dir.join("short.funda");
-    std::fs::write(&short, b"FNDATAIL").unwrap();
+    assert!(fs::write(&short, b"FNDATAIL").is_ok(), "write test fixture");
     assert!(!looks_like_fnda(&short));
+    Ok(())
 }
 
 #[test]
-fn refuses_damage_beyond_the_parity() {
+fn refuses_damage_beyond_the_parity() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("beyond");
-    let (path, _, _) = sample(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let (path, _, _) = sample(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
     let entries = read_index(&mut File::open(&path).unwrap(), &mut RepairReport::default()).unwrap();
     let doc = entries.iter().find(|e| e.kind == KIND_DOCUMENT).unwrap();
     let size = doc.layout.shard_size as usize;
     for i in 0..(doc.layout.parity_shards as usize + 1) {
-        let at = doc.offset as usize + i * size;
+        let at = usize_from_u64(doc.offset) + i * size;
         bytes[at] ^= 0xFF;
     }
-    std::fs::write(&path, &bytes).unwrap();
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
     let err = read_file(&path, &dir.join("blobs"), None).err().unwrap();
     assert!(err.contains("damaged"), "{err}");
+    Ok(())
 }
 
 #[test]
-fn verify_reports_repairs_without_extracting() {
+fn verify_reports_repairs_without_extracting() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("verify");
-    let (path, _, _) = sample(&dir);
+    let (path, _, _) = sample(&dir)?;
     assert_eq!(verify(&path).unwrap(), RepairReport::default());
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
     let entries = read_index(&mut File::open(&path).unwrap(), &mut RepairReport::default()).unwrap();
     let geom = entries.iter().find(|e| e.kind == KIND_GEOMETRY).unwrap();
-    bytes[geom.offset as usize + 3] ^= 1;
-    std::fs::write(&path, &bytes).unwrap();
+    bytes[usize_from_u64(geom.offset) + 3] ^= 1;
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
     assert_eq!(verify(&path).unwrap().repaired_shards, 1);
+    Ok(())
 }
 
 #[test]
@@ -163,17 +181,19 @@ fn writes_into_memory_too() {
     let cbor = json_to_cbor(r#"{"features":[]}"#).unwrap();
     let (b, m) = (BTreeMap::new(), BTreeMap::new());
     let mut out = Cursor::new(Vec::new());
-    let entries = write(&mut out, &document_sections(&info, &cbor, &b, &m, &[])).unwrap();
+    let entries =
+        write(&mut out, &document_sections(&info, &cbor, &SectionFiles { blobs: &b, meshes: &m, carried: &[] }))
+            .unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(&out.get_ref()[0..8], MAGIC);
 }
 
-fn future_file(dir: &Path) -> (PathBuf, Vec<u8>) {
+fn future_file(dir: &Path) -> Result<(PathBuf, Vec<u8>), Box<dyn Error>> {
     let payload: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
-    let info = json_to_cbor("{}").unwrap();
-    let cbor = json_to_cbor(r#"{"version":11,"features":[]}"#).unwrap();
+    let info = json_to_cbor("{}")?;
+    let cbor = json_to_cbor(r#"{"version":11,"features":[]}"#)?;
     let (b, m) = (BTreeMap::new(), BTreeMap::new());
-    let mut sections = document_sections(&info, &cbor, &b, &m, &[]);
+    let mut sections = document_sections(&info, &cbor, &SectionFiles { blobs: &b, meshes: &m, carried: &[] });
     sections.push(SectionSpec {
         kind: 9,
         name: "futureIndex".into(),
@@ -181,43 +201,49 @@ fn future_file(dir: &Path) -> (PathBuf, Vec<u8>) {
         layout: SMALL_LAYOUT,
     });
     let path = dir.join("future.fundab");
-    write(&mut File::create(&path).unwrap(), &sections).unwrap();
-    (path, payload)
+    write(&mut File::create(&path)?, &sections)?;
+    Ok((path, payload))
 }
 
-fn index_of(path: &Path) -> Vec<Entry> {
-    read_index(&mut File::open(path).unwrap(), &mut RepairReport::default()).unwrap()
+fn index_of(path: &Path) -> Result<Vec<Entry>, Box<dyn Error>> {
+    Ok(read_index(&mut File::open(path)?, &mut RepairReport::default())?)
 }
 
 #[test]
-fn a_section_of_an_unknown_kind_is_carried_and_written_back() {
+fn a_section_of_an_unknown_kind_is_carried_and_written_back() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("carry");
-    let (path, payload) = future_file(&dir);
+    let (path, payload) = future_file(&dir)?;
     let carry = dir.join("sections");
     let opened = read_file(&path, &dir.join("blobs"), Some(&carry)).unwrap();
-    let original = index_of(&path).into_iter().find(|e| e.kind == 9).unwrap();
+    let original = index_of(&path)?.into_iter().find(|e| e.kind == 9).ok_or("future section missing")?;
     assert_eq!(opened.carried, vec![Carried { kind: 9, name: "futureIndex".into(), hash: hex(&original.raw_hash) }]);
     let kept = carry.join(format!("{}.bin", opened.carried[0].hash));
-    assert_eq!(std::fs::read(&kept).unwrap(), payload);
+    assert_eq!(fs::read(&kept).unwrap(), payload);
 
     let info = json_to_cbor("{}").unwrap();
     let cbor = json_to_cbor(&opened.document_json).unwrap();
     let (b, m) = (BTreeMap::new(), BTreeMap::new());
     let carried = vec![(opened.carried[0].clone(), kept)];
     let again = dir.join("again.fundab");
-    write(&mut File::create(&again).unwrap(), &document_sections(&info, &cbor, &b, &m, &carried)).unwrap();
-    let written = index_of(&again).into_iter().find(|e| e.kind == 9).unwrap();
+    write(
+        &mut File::create(&again).unwrap(),
+        &document_sections(&info, &cbor, &SectionFiles { blobs: &b, meshes: &m, carried: &carried }),
+    )
+    .unwrap();
+    let written = index_of(&again)?.into_iter().find(|e| e.kind == 9).ok_or("written future section missing")?;
     assert_eq!((written.name, written.raw_len, written.raw_hash), (original.name, original.raw_len, original.raw_hash));
     assert_eq!(verify(&again).unwrap(), RepairReport::default());
+    Ok(())
 }
 
 #[test]
-fn nothing_is_carried_without_a_carry_folder() {
+fn nothing_is_carried_without_a_carry_folder() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("nocarry");
-    let (path, _) = future_file(&dir);
+    let (path, _) = future_file(&dir)?;
     let opened = read_file(&path, &dir.join("blobs"), None).unwrap();
     assert!(opened.carried.is_empty());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    Ok(())
 }
 
 const SEG: usize = 64 << 10;
@@ -243,74 +269,86 @@ fn big_blob(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn write_blob(dir: &Path, name: &str, geometry: &[u8], o: &WriteOptions) -> (PathBuf, String) {
+fn write_blob(dir: &Path, name: &str, geometry: &[u8], o: &WriteOptions) -> Result<(PathBuf, String), Box<dyn Error>> {
     let hash = {
         let mut h = Blake2b128::new();
         h.update(geometry);
         hex(&h.finalize())
     };
     let blob = dir.join(format!("{name}.bin"));
-    std::fs::write(&blob, geometry).unwrap();
+    assert!(fs::write(&blob, geometry).is_ok(), "write test fixture");
     let blobs = BTreeMap::from([(hash.clone(), blob)]);
-    let info = json_to_cbor("{}").unwrap();
-    let cbor = json_to_cbor(r#"{"features":[]}"#).unwrap();
+    let info = json_to_cbor("{}")?;
+    let cbor = json_to_cbor(r#"{"features":[]}"#)?;
     let path = dir.join(format!("{name}.fundab"));
-    write_with(&mut File::create(&path).unwrap(), &document_sections(&info, &cbor, &blobs, &BTreeMap::new(), &[]), o)
-        .unwrap();
-    (path, hash)
+    write_with(
+        &mut File::create(&path)?,
+        &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &BTreeMap::new(), carried: &[] }),
+        o,
+    )?;
+    Ok((path, hash))
 }
 
 #[test]
-fn a_big_section_round_trips_in_segments() {
+fn a_big_section_round_trips_in_segments() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("segrt");
     let geometry = big_blob(3 << 20);
-    let (path, hash) = write_blob(&dir, "seg", &geometry, &opts(4));
+    let (path, hash) = write_blob(&dir, "seg", &geometry, &opts(4))?;
     let blobs = dir.join("blobs");
     read_file(&path, &blobs, None).unwrap();
-    assert_eq!(std::fs::read(blobs.join(format!("{hash}.bbrep"))).unwrap(), geometry);
+    assert_eq!(fs::read(blobs.join(format!("{hash}.bbrep"))).unwrap(), geometry);
     assert_eq!(verify(&path).unwrap(), RepairReport::default());
+    Ok(())
 }
 
 #[test]
-fn the_info_and_the_document_stay_one_stream_however_big() {
+fn the_info_and_the_document_stay_one_stream_however_big() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("bigdoc");
     let long = String::from_utf8(big_blob(3 * SEG)).unwrap();
     let info = json_to_cbor(&format!(r#"{{"note":"{long}"}}"#)).unwrap();
     let cbor = json_to_cbor(&format!(r#"{{"features":[],"note":"{long}"}}"#)).unwrap();
     let path = dir.join("doc.fundab");
     let none = BTreeMap::new();
-    write_with(&mut File::create(&path).unwrap(), &document_sections(&info, &cbor, &none, &none, &[]), &opts(4))
-        .unwrap();
-    assert!(index_of(&path).iter().all(|e| e.kind != KIND_SEGMENTS));
+    write_with(
+        &mut File::create(&path).unwrap(),
+        &document_sections(&info, &cbor, &SectionFiles { blobs: &none, meshes: &none, carried: &[] }),
+        &opts(4),
+    )
+    .unwrap();
+    assert!(index_of(&path)?.iter().all(|e| e.kind != KIND_SEGMENTS));
     let opened = read_file(&path, &dir.join("blobs"), None).unwrap();
     assert!(opened.document_json.contains(&long));
+    Ok(())
 }
 
 #[test]
-fn the_bytes_written_do_not_depend_on_the_thread_count() {
+fn the_bytes_written_do_not_depend_on_the_thread_count() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("segthreads");
     let geometry = big_blob(1 << 20);
-    let files: Vec<Vec<u8>> = [1, 2, 8]
-        .iter()
-        .map(|&t| std::fs::read(write_blob(&dir, &format!("t{t}"), &geometry, &opts(t)).0).unwrap())
-        .collect();
+    let mut files = Vec::new();
+    for threads in [1, 2, 8] {
+        let (path, _) = write_blob(&dir, &format!("t{threads}"), &geometry, &opts(threads))?;
+        files.push(fs::read(path)?);
+    }
     assert!(files.windows(2).all(|w| w[0] == w[1]));
+    Ok(())
 }
 
 #[test]
-fn a_carried_index_is_never_written_twice() {
+fn a_carried_index_is_never_written_twice() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("segcarry");
     let geometry = big_blob(4 * SEG);
-    let (path, hash) = write_blob(&dir, "seg", &geometry, &opts(2));
+    let (path, hash) = write_blob(&dir, "seg", &geometry, &opts(2))?;
     let old = read_section_of_kind(&path, KIND_SEGMENTS).unwrap().unwrap();
     let stale = dir.join("stale.bin");
-    std::fs::write(&stale, &old).unwrap();
+    assert!(fs::write(&stale, &old).is_ok(), "write test fixture");
     let carried = vec![(Carried { kind: KIND_SEGMENTS, name: "segments".into(), hash: "00".into() }, stale)];
     let blobs = BTreeMap::from([(hash, dir.join("seg.bin"))]);
     let info = json_to_cbor("{}").unwrap();
     let cbor = json_to_cbor(r#"{"features":[]}"#).unwrap();
     let meshes = BTreeMap::new();
-    let mut sections = document_sections(&info, &cbor, &blobs, &meshes, &carried);
+    let mut sections =
+        document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &meshes, carried: &carried });
     sections.push(SectionSpec {
         kind: KIND_SEGMENTS,
         name: "segments".into(),
@@ -319,16 +357,17 @@ fn a_carried_index_is_never_written_twice() {
     });
     let again = dir.join("again.fundab");
     write_with(&mut File::create(&again).unwrap(), &sections, &opts(2)).unwrap();
-    assert_eq!(index_of(&again).iter().filter(|e| e.kind == KIND_SEGMENTS).count(), 1);
+    assert_eq!(index_of(&again)?.iter().filter(|e| e.kind == KIND_SEGMENTS).count(), 1);
     let opened = read_file(&again, &dir.join("blobs"), Some(&dir.join("carry"))).unwrap();
     assert!(opened.carried.is_empty());
+    Ok(())
 }
 
 #[test]
-fn an_open_writes_no_mesh_section_to_disk() {
+fn an_open_writes_no_mesh_section_to_disk() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("nomesh");
     let blob = dir.join("blob.bin");
-    std::fs::write(&blob, b"geometry").unwrap();
+    assert!(fs::write(&blob, b"geometry").is_ok(), "write test fixture");
     let hash = {
         let mut h = Blake2b128::new();
         h.update(b"geometry");
@@ -336,30 +375,35 @@ fn an_open_writes_no_mesh_section_to_disk() {
     };
     let blobs = BTreeMap::from([(hash, blob)]);
     let mesh = dir.join("mesh.bin");
-    std::fs::write(&mesh, b"MESH".repeat(100)).unwrap();
+    assert!(fs::write(&mesh, b"MESH".repeat(100)).is_ok(), "write test fixture");
     let meshes = BTreeMap::from([("abcd-t0".to_string(), mesh)]);
     let info = json_to_cbor(r#"{"app":"test"}"#).unwrap();
     let cbor = json_to_cbor(r#"{"version":9,"features":[]}"#).unwrap();
     let path = dir.join("part.fundab");
-    write(&mut File::create(&path).unwrap(), &document_sections(&info, &cbor, &blobs, &meshes, &[])).unwrap();
-    assert!(index_of(&path).iter().any(|e| e.kind == KIND_MESH));
+    write(
+        &mut File::create(&path).unwrap(),
+        &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &meshes, carried: &[] }),
+    )
+    .unwrap();
+    assert!(index_of(&path)?.iter().any(|e| e.kind == KIND_MESH));
     let store = dir.join("store");
     let opened = read_file(&path, &store.join("blobs"), Some(&store.join("carry"))).unwrap();
     assert!(opened.carried.is_empty());
     let mut written: Vec<_> =
-        std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     written.sort();
     assert_eq!(written, ["blobs", "carry"]);
-    assert_eq!(std::fs::read_dir(store.join("carry")).unwrap().count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(fs::read_dir(store.join("carry")).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 fn encode_table(entries: &[Entry]) -> Vec<u8> {
     let mut t = TABLE_MAGIC.to_vec();
-    t.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    t.extend_from_slice(&u32::try_from(entries.len()).unwrap_or(u32::MAX).to_le_bytes());
     for e in entries {
         t.extend_from_slice(&[e.kind, e.codec]);
-        t.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        t.extend_from_slice(&u16::try_from(e.name.len()).unwrap_or(u16::MAX).to_le_bytes());
         t.extend_from_slice(e.name.as_bytes());
         for v in [e.offset, e.stored_len, e.raw_len] {
             t.extend_from_slice(&v.to_le_bytes());
@@ -373,12 +417,12 @@ fn encode_table(entries: &[Entry]) -> Vec<u8> {
 }
 
 /// Rewrite a file's section table through `edit`, both copies, with headers that point at the new table.
-fn retable(path: &Path, edit: impl FnOnce(&mut Vec<Entry>)) {
-    let mut entries = index_of(path);
+fn retable(path: &Path, edit: impl FnOnce(&mut Vec<Entry>)) -> Result<(), Box<dyn Error>> {
+    let mut entries = index_of(path)?;
     edit(&mut entries);
     let table = encode_table(&entries);
-    let mut bytes = std::fs::read(path).unwrap();
-    let h = HEADER_LEN as usize;
+    let mut bytes = fs::read(path)?;
+    let h = 64;
     let mut tail = bytes.split_off(bytes.len() - h);
     let (a, b) = (bytes.len() as u64, (bytes.len() + table.len()) as u64);
     bytes.extend_from_slice(&table);
@@ -392,29 +436,31 @@ fn retable(path: &Path, edit: impl FnOnce(&mut Vec<Entry>)) {
         header[56..60].copy_from_slice(&crc.to_le_bytes());
     }
     bytes.extend_from_slice(&tail);
-    std::fs::write(path, bytes).unwrap();
+    assert!(fs::write(path, bytes).is_ok(), "write test fixture");
+    Ok(())
 }
 
 #[test]
-fn a_table_whose_sections_share_bytes_is_refused() {
+fn a_table_whose_sections_share_bytes_is_refused() -> Result<(), Box<dyn Error>> {
     for shift in [0, 1] {
         let dir = tmpdir("overlap");
-        let (path, _, _) = sample(&dir);
+        let (path, _, _) = sample(&dir)?;
         retable(&path, |entries| {
             let mut copy = entries.iter().find(|e| e.kind == KIND_GEOMETRY).unwrap().clone();
             copy.kind = 9;
             copy.offset += shift;
             entries.push(copy);
-        });
+        })?;
         let err = read_file(&path, &dir.join("blobs"), Some(&dir.join("carry"))).map(|_| ()).unwrap_err();
         assert!(err.contains("damaged"), "{err}");
         assert!(!dir.join("carry").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
+    Ok(())
 }
 
 #[test]
-fn one_geometry_hash_is_extracted_once_however_often_the_table_lists_it() {
+fn one_geometry_hash_is_extracted_once_however_often_the_table_lists_it() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("dedupe");
     let geometry = big_blob(50_000);
     let hash = {
@@ -423,11 +469,11 @@ fn one_geometry_hash_is_extracted_once_however_often_the_table_lists_it() {
         hex(&h.finalize())
     };
     let blob = dir.join("blob.bin");
-    std::fs::write(&blob, &geometry).unwrap();
+    assert!(fs::write(&blob, &geometry).is_ok(), "write test fixture");
     let blobs = BTreeMap::from([(hash.clone(), blob)]);
-    let (info, cbor) = (json_to_cbor("{}").unwrap(), json_to_cbor(r#"{"features":[]}"#).unwrap());
+    let (info, cbor) = (json_to_cbor("{}")?, json_to_cbor(r#"{"features":[]}"#)?);
     let meshes = BTreeMap::new();
-    let mut specs = document_sections(&info, &cbor, &blobs, &meshes, &[]);
+    let mut specs = document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &meshes, carried: &[] });
     specs.push(SectionSpec {
         kind: KIND_GEOMETRY,
         name: hash.clone(),
@@ -435,16 +481,17 @@ fn one_geometry_hash_is_extracted_once_however_often_the_table_lists_it() {
         layout: LARGE_LAYOUT,
     });
     let path = dir.join("twice.fundab");
-    write(&mut File::create(&path).unwrap(), &specs).unwrap();
+    write(&mut File::create(&path)?, &specs)?;
     // The second copy declares a length its bytes do not have, so reading it would fail the open.
-    retable(&path, |entries| entries.iter_mut().filter(|e| e.kind == KIND_GEOMETRY).nth(1).unwrap().raw_len += 1);
+    retable(&path, |entries| entries.iter_mut().filter(|e| e.kind == KIND_GEOMETRY).nth(1).unwrap().raw_len += 1)?;
     read_file(&path, &dir.join("blobs"), None).unwrap();
-    assert_eq!(std::fs::read(dir.join("blobs").join(format!("{hash}.bbrep"))).unwrap(), geometry);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(fs::read(dir.join("blobs").join(format!("{hash}.bbrep"))).unwrap(), geometry);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[test]
-fn an_open_refuses_sections_that_together_expand_past_its_budget() {
+fn an_open_refuses_sections_that_together_expand_past_its_budget() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("budget");
     let parts: Vec<Vec<u8>> = (0..2u8).map(|i| vec![i; 1000]).collect();
     let cbor = json_to_cbor("{}").unwrap();
@@ -454,7 +501,7 @@ fn an_open_refuses_sections_that_together_expand_past_its_budget() {
         source: Source::Bytes(&cbor),
         layout: SMALL_LAYOUT,
     };
-    let specs: Vec<SectionSpec> = std::iter::once(doc)
+    let specs: Vec<SectionSpec> = iter::once(doc)
         .chain(parts.iter().map(|p| {
             let mut h = Blake2b128::new();
             h.update(p);
@@ -472,48 +519,52 @@ fn an_open_refuses_sections_that_together_expand_past_its_budget() {
         for e in entries.iter_mut().filter(|e| e.kind == KIND_GEOMETRY) {
             e.raw_len = 5 << 30;
         }
-    });
+    })?;
     let err = read_file(&path, &dir.join("blobs"), None).map(|_| ()).unwrap_err();
     assert!(err.contains("8 GiB"), "{err}");
-    assert_eq!(std::fs::read_dir(dir.join("blobs")).unwrap().count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(fs::read_dir(dir.join("blobs")).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[test]
-fn an_unread_section_past_the_budget_is_dropped_and_the_open_goes_on() {
+fn an_unread_section_past_the_budget_is_dropped_and_the_open_goes_on() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("carrybudget");
-    let (path, _) = future_file(&dir);
-    retable(&path, |entries| entries.iter_mut().find(|e| e.kind == 9).unwrap().raw_len = 9 << 30);
+    let (path, _) = future_file(&dir)?;
+    retable(&path, |entries| entries.iter_mut().find(|e| e.kind == 9).unwrap().raw_len = 9 << 30)?;
     let carry = dir.join("sections");
     let opened = read_file(&path, &dir.join("blobs"), Some(&carry)).unwrap();
-    assert!(same_json(&opened.document_json, r#"{"version":11,"features":[]}"#));
+    assert!(same_json(&opened.document_json, r#"{"version":11,"features":[]}"#)?);
     assert!(opened.carried.is_empty());
     assert_eq!(opened.report, RepairReport { dropped_sections: 1, ..Default::default() });
-    assert_eq!(std::fs::read_dir(&carry).unwrap().count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(fs::read_dir(&carry).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[test]
-fn an_unread_section_that_fails_its_check_is_counted_as_dropped() {
+fn an_unread_section_that_fails_its_check_is_counted_as_dropped() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("carrydamaged");
-    let (path, payload) = future_file(&dir);
-    retable(&path, |entries| entries.iter_mut().find(|e| e.kind == 9).unwrap().raw_len = payload.len() as u64 + 1);
+    let (path, payload) = future_file(&dir)?;
+    retable(&path, |entries| entries.iter_mut().find(|e| e.kind == 9).unwrap().raw_len = payload.len() as u64 + 1)?;
     let opened = read_file(&path, &dir.join("blobs"), Some(&dir.join("sections"))).unwrap();
     assert!(opened.carried.is_empty());
     assert_eq!(opened.report, RepairReport { dropped_sections: 1, ..Default::default() });
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 #[test]
-fn a_document_section_past_the_json_cap_is_refused_before_it_is_read() {
+fn a_document_section_past_the_json_cap_is_refused_before_it_is_read() -> Result<(), Box<dyn Error>> {
     let dir = tmpdir("doccap");
-    let (path, _, _) = sample(&dir);
+    let (path, _, _) = sample(&dir)?;
     retable(&path, |entries| {
         entries.iter_mut().find(|e| e.kind == KIND_DOCUMENT).unwrap().raw_len = (1 << 30) + 1;
-    });
+    })?;
     let err = read_file(&path, &dir.join("blobs"), None).map(|_| ()).unwrap_err();
     assert!(err.contains("1024 MiB"), "{err}");
     let err = read_section_of_kind(&path, KIND_DOCUMENT).unwrap_err();
     assert!(err.contains("1024 MiB"), "{err}");
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
+    Ok(())
 }

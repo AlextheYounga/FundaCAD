@@ -2,11 +2,17 @@
 //! top-level map of content hash to base64 BinTools bytes, written last so a person sees the feature tree first.
 //! Opening publishes each blob only once its bytes prove the hash, as the binary and ZIP readers do.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use collections::BTreeMap;
+use fs::File;
+use io::{Read, Write};
+use path::{Path, PathBuf};
+use std::collections;
+use std::fs;
+use std::io;
+use std::path;
+use std::process;
 
+use base64::engine;
 use base64::Engine;
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
@@ -44,7 +50,7 @@ fn temp_sibling(target: &Path) -> PathBuf {
     let mut b = [0u8; 8];
     let _ = getrandom::getrandom(&mut b);
     let mut n = target.as_os_str().to_os_string();
-    n.push(format!(".tmp-{}-{}", std::process::id(), u64::from_le_bytes(b)));
+    n.push(format!(".tmp-{}-{}", process::id(), u64::from_le_bytes(b)));
     PathBuf::from(n)
 }
 
@@ -74,7 +80,7 @@ pub fn write_json_document(
         if !is_hash(hash) {
             return Err(format!("not a geometry hash: {hash}"));
         }
-        let meta = std::fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?;
+        let meta = fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?;
         text_len = text_len.saturating_add(meta.len().div_ceil(3) * 4 + 64);
     }
     if text_len > MAX_DOC_TEXT {
@@ -86,13 +92,13 @@ pub fn write_json_document(
 
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
     let tmp = temp_sibling(dest);
     let build = || -> Result<(), String> {
-        let mut out = std::io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
-        let w = |out: &mut std::io::BufWriter<File>, s: &str| out.write_all(s.as_bytes()).map_err(|e| e.to_string());
+        let mut out = io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
+        let w = |out: &mut io::BufWriter<File>, s: &str| out.write_all(s.as_bytes()).map_err(|e| e.to_string());
         w(&mut out, body)?;
         if !blob_paths.is_empty() {
             if body != "{" {
@@ -103,9 +109,8 @@ pub fn write_json_document(
                 w(&mut out, &format!("{}\n    \"{hash}\": \"", if i == 0 { "" } else { "," }))?;
                 let mut f = File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
                 {
-                    let mut enc =
-                        base64::write::EncoderWriter::new(&mut out, &base64::engine::general_purpose::STANDARD);
-                    std::io::copy(&mut f, &mut enc).map_err(|e| e.to_string())?;
+                    let mut enc = base64::write::EncoderWriter::new(&mut out, &engine::general_purpose::STANDARD);
+                    io::copy(&mut f, &mut enc).map_err(|e| e.to_string())?;
                     enc.finish().map_err(|e| e.to_string())?;
                 }
                 w(&mut out, "\"")?;
@@ -117,11 +122,11 @@ pub fn write_json_document(
         file.sync_all().map_err(|e| e.to_string())
     };
     if let Err(e) = build() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
     if let Some(parent) = dest.parent() {
@@ -168,7 +173,7 @@ pub fn read_json_document(path: &Path, blob_dir: &Path) -> Result<String, String
         return Ok(text);
     };
     let map = geometry.as_object().ok_or(DAMAGED)?;
-    std::fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
     let mut total: u64 = 0;
     for (hash, data) in map {
         let b64 = data.as_str().filter(|_| is_hash(hash)).ok_or(DAMAGED)?;
@@ -180,7 +185,7 @@ pub fn read_json_document(path: &Path, blob_dir: &Path) -> Result<String, String
         if final_path.exists() {
             continue;
         }
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| DAMAGED.to_string())?;
+        let bytes = engine::general_purpose::STANDARD.decode(b64).map_err(|_| DAMAGED.to_string())?;
         if hash_hex(&bytes) != *hash {
             return Err("This document's geometry does not match its hash, the file is damaged \
                         or was modified. Opening it was refused rather than showing you the \
@@ -192,10 +197,10 @@ pub fn read_json_document(path: &Path, blob_dir: &Path) -> Result<String, String
             let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
             out.write_all(&bytes).map_err(|e| e.to_string())?;
             out.sync_all().map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &final_path).map_err(|e| e.to_string())
+            fs::rename(&tmp, &final_path).map_err(|e| e.to_string())
         };
         if let Err(e) = publish() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     }

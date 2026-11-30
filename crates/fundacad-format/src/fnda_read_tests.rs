@@ -2,14 +2,17 @@
 //! a section spans many groups with little data.
 
 use super::*;
+use std::env;
+use std::fs;
+use std::io;
 
 const TINY: Layout = Layout { shard_size: 1024, data_shards: 4, parity_shards: 2 };
 
 fn tmpdir(tag: &str) -> PathBuf {
     let mut b = [0u8; 8];
     getrandom::getrandom(&mut b).unwrap();
-    let d = std::env::temp_dir().join(format!("fundacad_fread_{tag}_{}", hex(&b)));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = env::temp_dir().join(format!("fundacad_fread_{tag}_{}", hex(&b)));
+    fs::create_dir_all(&d).unwrap();
     d
 }
 
@@ -20,7 +23,7 @@ fn noise(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            x as u8
+            u8::try_from(x & u32::from(u8::MAX)).unwrap_or_default()
         })
         .collect()
 }
@@ -55,15 +58,19 @@ fn tiny_file(dir: &Path) -> (PathBuf, Vec<u8>, Entry) {
 }
 
 fn shard_at(e: &Entry, g: u64, i: u64) -> usize {
-    (e.offset + (g * e.shards_per_group() + i) * e.layout.shard_size as u64) as usize
+    usize_from_u64(e.offset + (g * e.shards_per_group() + i) * e.layout.shard_size as u64)
+}
+
+fn usize_from_u64(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 fn flip(path: &Path, at: &[usize]) {
-    let mut bytes = std::fs::read(path).unwrap();
+    let mut bytes = fs::read(path).unwrap();
     for &i in at {
         bytes[i] ^= 0x5A;
     }
-    std::fs::write(path, bytes).unwrap();
+    fs::write(path, bytes).unwrap();
 }
 
 /// The shard by shard reader this one replaced, kept as the reference.
@@ -71,9 +78,9 @@ fn reference_stored(path: &Path, e: &Entry) -> Result<(Vec<u8>, u64), ()> {
     let mut f = File::open(path).unwrap();
     let l = e.layout;
     let rs = ReedSolomon::new(l.data_shards as usize, l.parity_shards as usize).unwrap();
-    let n = e.shards_per_group() as usize;
+    let n = usize_from_u64(e.shards_per_group());
     let size = l.shard_size as usize;
-    let mut raw = vec![0u8; (e.groups() * n as u64 * 4) as usize];
+    let mut raw = vec![0u8; usize_from_u64(e.groups() * n as u64 * 4)];
     f.seek(SeekFrom::Start(e.crc_table_offset())).unwrap();
     let _ = read_fully(&mut f, &mut raw);
     let crcs: Vec<u32> = raw.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -85,7 +92,7 @@ fn reference_stored(path: &Path, e: &Entry) -> Result<(Vec<u8>, u64), ()> {
         for i in 0..n {
             let mut shard = vec![0u8; size];
             let got = read_fully(&mut f, &mut shard).unwrap();
-            let ok = got == size && crcs.get(g as usize * n + i).is_some_and(|c| *c == crc32fast::hash(&shard));
+            let ok = got == size && crcs.get(usize_from_u64(g) * n + i).is_some_and(|c| *c == crc32fast::hash(&shard));
             if !ok && i < l.data_shards as usize {
                 bad += 1;
             }
@@ -99,11 +106,11 @@ fn reference_stored(path: &Path, e: &Entry) -> Result<(Vec<u8>, u64), ()> {
             out.extend_from_slice(&s.unwrap());
         }
     }
-    out.truncate(e.stored_len as usize);
+    out.truncate(usize_from_u64(e.stored_len));
     Ok((out, repaired))
 }
 
-fn read_fully(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_fully(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
     while got < buf.len() {
         match f.read(&mut buf[got..])? {
@@ -133,7 +140,7 @@ fn read_geometry(path: &Path, e: &Entry) -> Result<(Vec<u8>, u64), String> {
 }
 
 fn nothing_published(blobs: &Path) -> bool {
-    std::fs::read_dir(blobs).map(|d| d.count() == 0).unwrap_or(true)
+    fs::read_dir(blobs).map_or(true, |d| d.count() == 0)
 }
 
 #[test]
@@ -189,7 +196,7 @@ fn damage_across_two_groups_is_repaired_in_each() {
 fn a_damaged_crc_entry_costs_one_repair() {
     let dir = tmpdir("crc");
     let (path, geometry, e) = tiny_file(&dir);
-    flip(&path, &[e.crc_table_offset() as usize + 4]);
+    flip(&path, &[usize_from_u64(e.crc_table_offset()) + 4]);
     assert_eq!(read_geometry(&path, &e).unwrap(), (geometry, 1));
 }
 
@@ -197,13 +204,11 @@ fn a_damaged_crc_entry_costs_one_repair() {
 fn a_truncated_file_is_an_error_and_publishes_nothing() {
     let dir = tmpdir("trunc");
     let (path, _, e) = tiny_file(&dir);
-    let bytes = std::fs::read(&path).unwrap();
-    let table_a = parse_header(&bytes[..HEADER_LEN as usize], MAGIC).unwrap().table_a as usize;
-    for (i, cut) in
-        [HEADER_LEN as usize + 10, (e.offset + e.stored_len / 2) as usize, table_a + 6].into_iter().enumerate()
-    {
+    let bytes = fs::read(&path).unwrap();
+    let table_a = usize_from_u64(parse_header(&bytes[..64], MAGIC).unwrap().table_a);
+    for (i, cut) in [64 + 10, usize_from_u64(e.offset + e.stored_len / 2), table_a + 6].into_iter().enumerate() {
         let short = dir.join(format!("short{i}.fundab"));
-        std::fs::write(&short, &bytes[..cut]).unwrap();
+        fs::write(&short, &bytes[..cut]).unwrap();
         let blobs = dir.join(format!("blobs{i}"));
         let err = read_file(&short, &blobs, None).err().unwrap();
         assert!(err.contains("damaged"), "{err}");
@@ -216,20 +221,20 @@ fn a_truncated_file_is_an_error_and_publishes_nothing() {
 fn a_file_cut_inside_its_trailer_still_opens_from_its_header() {
     let dir = tmpdir("trailer");
     let (path, geometry, _) = tiny_file(&dir);
-    let bytes = std::fs::read(&path).unwrap();
-    std::fs::write(&path, &bytes[..bytes.len() - 20]).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() - 20]).unwrap();
     let blobs = dir.join("blobs");
     read_file(&path, &blobs, None).unwrap();
-    assert_eq!(std::fs::read(blobs.join(format!("{}.bbrep", hash_hex(&geometry)))).unwrap(), geometry);
+    assert_eq!(fs::read(blobs.join(format!("{}.bbrep", hash_hex(&geometry)))).unwrap(), geometry);
 }
 
 #[test]
 fn a_damaged_first_table_falls_back_to_the_second() {
     let dir = tmpdir("tables");
     let (path, _, _) = tiny_file(&dir);
-    let bytes = std::fs::read(&path).unwrap();
-    let h = parse_header(&bytes[..HEADER_LEN as usize], MAGIC).unwrap();
-    flip(&path, &[h.table_a as usize + 9]);
+    let bytes = fs::read(&path).unwrap();
+    let h = parse_header(&bytes[..64], MAGIC).unwrap();
+    flip(&path, &[usize_from_u64(h.table_a) + 9]);
     let opened = read_file(&path, &dir.join("blobs"), None).unwrap();
     assert!(opened.report.used_backup_index);
     flip(&path, &[3]);
@@ -267,17 +272,20 @@ fn a_section_declared_bigger_than_the_file_is_refused() {
 
 /// Rewrite both tables and headers, with `edit` applied to every entry.
 pub(super) fn rewrite_table(path: &Path, edit: impl Fn(&mut Entry)) {
-    let mut bytes = std::fs::read(path).unwrap();
-    let table_a = parse_header(&bytes[0..HEADER_LEN as usize], MAGIC).unwrap().table_a;
+    let mut bytes = fs::read(path).unwrap();
+    let table_a = parse_header(&bytes[0..64], MAGIC).unwrap().table_a;
     let mut entries = read_index(&mut File::open(path).unwrap(), &mut RepairReport::default()).unwrap();
     entries.iter_mut().for_each(&edit);
-    bytes.truncate(table_a as usize);
-    let table = encode_table(&entries);
+    bytes.truncate(usize_from_u64(table_a));
+    let table_result = encode_table(&entries);
+    assert!(table_result.is_ok(), "test table must fit the file format: {table_result:?}");
+    let table = table_result.unwrap_or_default();
     let crc = crc32fast::hash(&table);
     let table_b = table_a + table.len() as u64;
     bytes.extend_from_slice(&table);
     bytes.extend_from_slice(&table);
-    bytes.extend_from_slice(&encode_header(TAIL_MAGIC, table_a, table_b, table.len() as u64, crc));
-    bytes[0..HEADER_LEN as usize].copy_from_slice(&encode_header(MAGIC, table_a, table_b, table.len() as u64, crc));
-    std::fs::write(path, bytes).unwrap();
+    let header = Header { table_a, table_b, table_len: table.len() as u64, table_crc: crc };
+    bytes.extend_from_slice(&encode_header(TAIL_MAGIC, header));
+    bytes[0..64].copy_from_slice(&encode_header(MAGIC, header));
+    fs::write(path, bytes).unwrap();
 }

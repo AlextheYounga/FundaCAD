@@ -2,11 +2,17 @@
 //! document section, a `.funda` one streaming parse that skips every other key.
 
 use crate::fnda::{self, KIND_DOCUMENT};
-use serde::de::IgnoredAny;
+use crate::json_doc;
+use collections::BTreeMap;
+use io::{BufReader, Read};
+use path::Path;
+use serde::de::{self, IgnoredAny};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::{BufReader, Read};
-use std::path::Path;
+use std::collections;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct VersionRow {
@@ -48,12 +54,12 @@ struct Pairs(Vec<(String, Lenient<String>)>);
 impl<'de> Deserialize<'de> for Pairs {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+        impl<'de> de::Visitor<'de> for V {
             type Value = Pairs;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a map")
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Pairs, A::Error> {
+            fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Pairs, A::Error> {
                 let mut out = Vec::new();
                 while let Some(pair) = m.next_entry()? {
                     out.push(pair);
@@ -83,15 +89,15 @@ struct RawRow {
     message: Lenient<String>,
     #[serde(default)]
     time: Lenient<f64>,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     tree: RawTree,
 }
 
 #[derive(Deserialize)]
 struct RawTree {
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     features: Vec<IgnoredAny>,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     rest: String,
 }
 
@@ -154,13 +160,13 @@ fn summarise(format: &'static str, head: Head) -> Summary {
     Summary { format, versions, branches, current }
 }
 
-fn damaged(e: impl std::fmt::Display) -> String {
+fn damaged(e: impl fmt::Display) -> String {
     format!("the document could not be read: {e}")
 }
 
 /// None for a file this cannot summarise cheaply, the old ZIP container.
 pub fn read_summary(path: &Path) -> Result<Option<Summary>, String> {
-    let mut file = std::fs::File::open(path).map_err(damaged)?;
+    let mut file = fs::File::open(path).map_err(damaged)?;
     let mut magic = [0u8; 8];
     let n = file.read(&mut magic).map_err(damaged)?;
     if magic[..n].starts_with(b"PK") {
@@ -174,10 +180,10 @@ pub fn read_summary(path: &Path) -> Result<Option<Summary>, String> {
         return Ok(Some(summarise("fundab", head)));
     }
     drop(file);
-    let file = std::fs::File::open(path).map_err(damaged)?;
-    let cap = crate::json_doc::MAX_DOC_TEXT;
+    let file = fs::File::open(path).map_err(damaged)?;
+    let cap = json_doc::MAX_DOC_TEXT;
     if file.metadata().map_err(damaged)?.len() > cap {
-        return Err(crate::json_doc::too_big(cap));
+        return Err(json_doc::too_big(cap));
     }
     let head: Head = serde_json::from_reader(BufReader::new(file.take(cap))).map_err(damaged)?;
     Ok(Some(summarise("funda", head)))

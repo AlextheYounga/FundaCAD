@@ -1,12 +1,16 @@
-use fundacad_format::fnda::{document_sections, hex, json_to_cbor, write};
+use fundacad_format::fnda::{document_sections, hex, json_to_cbor, write, SectionFiles};
 use fundacad_format::summary::*;
 use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::path;
 
-fn tmpdir(tag: &str) -> std::path::PathBuf {
+fn tmpdir(tag: &str) -> path::PathBuf {
     let mut b = [0u8; 8];
-    getrandom::getrandom(&mut b).unwrap();
-    let d = std::env::temp_dir().join(format!("fundacad_summary_{tag}_{}", hex(&b)));
-    std::fs::create_dir_all(&d).unwrap();
+    assert!(getrandom::getrandom(&mut b).is_ok(), "obtain test randomness");
+    let d = env::temp_dir().join(format!("fundacad_summary_{tag}_{}", hex(&b)));
+    assert!(fs::create_dir_all(&d).is_ok(), "create test directory");
     d
 }
 
@@ -57,12 +61,14 @@ fn with_geometry(doc: &str) -> String {
 fn a_json_document_and_a_binary_one_give_the_same_rows() {
     let dir = tmpdir("both");
     let json = dir.join("part.funda");
-    std::fs::write(&json, with_geometry(DOC)).unwrap();
+    assert!(fs::write(&json, with_geometry(DOC)).is_ok(), "write test fixture");
     assert_eq!(read_summary(&json).unwrap(), Some(want("funda")));
 
     let blob = dir.join("blob.bin");
-    let geometry: Vec<u8> = (0..400_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-    std::fs::write(&blob, &geometry).unwrap();
+    let geometry: Vec<u8> = (0..400_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 13) & u32::from(u8::MAX)).unwrap_or_default())
+        .collect();
+    assert!(fs::write(&blob, &geometry).is_ok(), "write test fixture");
     let hash = {
         use blake2::{digest::consts::U16, Blake2b, Digest};
         hex(&Blake2b::<U16>::digest(&geometry))
@@ -71,51 +77,58 @@ fn a_json_document_and_a_binary_one_give_the_same_rows() {
     let info = json_to_cbor(r#"{"app":"test"}"#).unwrap();
     let cbor = json_to_cbor(DOC).unwrap();
     let bin = dir.join("part.fundab");
-    let mut file = std::fs::File::create(&bin).unwrap();
-    write(&mut file, &document_sections(&info, &cbor, &blobs, &BTreeMap::new(), &[])).unwrap();
+    let mut file = fs::File::create(&bin).unwrap();
+    write(
+        &mut file,
+        &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &BTreeMap::new(), carried: &[] }),
+    )
+    .unwrap();
     drop(file);
     assert_eq!(read_summary(&bin).unwrap(), Some(want("fundab")));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_document_without_history_has_no_rows() {
     let dir = tmpdir("none");
     let path = dir.join("plain.funda");
-    std::fs::write(&path, r#"{ "version": 10, "features": [] }"#).unwrap();
+    assert!(fs::write(&path, r#"{ "version": 10, "features": [] }"#).is_ok(), "write test fixture");
     let s = read_summary(&path).unwrap().unwrap();
     assert!(s.versions.is_empty() && s.branches.is_empty());
     assert_eq!(s.current, "main");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
-fn summary_of(tag: &str, doc: &str) -> Summary {
+fn summary_of(tag: &str, doc: &str) -> Result<Summary, Box<dyn Error>> {
     let dir = tmpdir(tag);
     let path = dir.join("part.funda");
-    std::fs::write(&path, doc).unwrap();
-    let s = read_summary(&path).unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    s
+    assert!(fs::write(&path, doc).is_ok(), "write test fixture");
+    let Some(s) = read_summary(&path)? else {
+        return Err("summary fixture produced no summary".into());
+    };
+    let _ = fs::remove_dir_all(&dir);
+    Ok(s)
 }
 
 #[test]
-fn rows_of_the_wrong_shape_are_read_as_the_app_reads_them() {
+fn rows_of_the_wrong_shape_are_read_as_the_app_reads_them() -> Result<(), Box<dyn Error>> {
     let row = r#"{ "id": "v1", "parent": 4, "branch": "main", "tree": { "features": [], "rest": "r" } }"#;
     let s = summary_of(
         "parent",
         &format!(r#"{{ "versions": {{ "versions": [{row}], "branches": {{ "main": "v1" }} }} }}"#),
-    );
+    )?;
     assert_eq!(s.versions.len(), 1);
     assert_eq!(s.versions[0].parent, None);
     for repo in [r#""versions": 3"#, r#""versions": { "versions": {}, "branches": [] }"#] {
-        let s = summary_of("shape", &format!("{{ {repo} }}"));
+        let s = summary_of("shape", &format!("{{ {repo} }}"))?;
         assert!(s.versions.is_empty() && s.branches.is_empty());
         assert_eq!(s.current, "main");
     }
+    Ok(())
 }
 
 #[test]
-fn with_no_current_branch_the_first_in_the_file_is_taken() {
+fn with_no_current_branch_the_first_in_the_file_is_taken() -> Result<(), Box<dyn Error>> {
     let row = |id: &str| format!(r#"{{ "id": "{id}", "branch": "b", "tree": {{ "features": [], "rest": "r" }} }}"#);
     let doc = |branches: &str| {
         format!(
@@ -125,27 +138,28 @@ fn with_no_current_branch_the_first_in_the_file_is_taken() {
             row("v3")
         )
     };
-    assert_eq!(summary_of("order", &doc(r#""zeta": "v1", "alpha": "v2""#)).current, "zeta");
-    assert_eq!(summary_of("index", &doc(r#""zeta": "v1", "10": "v2", "2": "v3""#)).current, "2");
+    assert_eq!(summary_of("order", &doc(r#""zeta": "v1", "alpha": "v2""#))?.current, "zeta");
+    assert_eq!(summary_of("index", &doc(r#""zeta": "v1", "10": "v2", "2": "v3""#))?.current, "2");
+    Ok(())
 }
 
 #[test]
 fn the_old_zip_container_is_not_summarised() {
     let dir = tmpdir("zip");
     let path = dir.join("old.funda");
-    std::fs::write(&path, b"PK\x03\x04rest of a zip").unwrap();
+    assert!(fs::write(&path, b"PK\x03\x04rest of a zip").is_ok(), "write test fixture");
     assert_eq!(read_summary(&path).unwrap(), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn garbage_and_a_missing_file_are_errors() {
     let dir = tmpdir("bad");
     let path = dir.join("bad.funda");
-    std::fs::write(&path, b"not json at all").unwrap();
+    assert!(fs::write(&path, b"not json at all").is_ok(), "write test fixture");
     assert!(read_summary(&path).is_err());
     assert!(read_summary(&dir.join("gone.funda")).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -161,9 +175,9 @@ fn it_serialises_as_the_webview_reads_it() {
 fn a_json_document_past_one_gib_is_not_summarised() {
     let dir = tmpdir("gib");
     let path = dir.join("huge.funda");
-    std::fs::write(&path, DOC).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((1 << 30) + 1).unwrap();
+    assert!(fs::write(&path, DOC).is_ok(), "write test fixture");
+    fs::OpenOptions::new().write(true).open(&path).unwrap().set_len((1 << 30) + 1).unwrap();
     let got = read_summary(&path).map(|_| ()).err();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     assert_eq!(got.as_deref(), Some("This document is larger than 1024 MiB and was refused."));
 }

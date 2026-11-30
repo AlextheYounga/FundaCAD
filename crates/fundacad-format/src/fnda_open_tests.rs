@@ -3,15 +3,30 @@
 
 use super::read_tests::rewrite_table;
 use super::*;
+use std::env;
+use std::fs;
+use std::slice;
+use std::thread;
+use std::time;
 
 const SEG: usize = 64 << 10;
 const SMALL_GROUPS: Layout = Layout { shard_size: 4096, data_shards: 4, parity_shards: 2 };
 
+fn usize_from_u64(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+fn encode_segments(rows: &[segments::Row]) -> Vec<u8> {
+    let encoded = segments::encode(rows);
+    assert!(encoded.is_ok(), "test segment index should fit the file format: {encoded:?}");
+    encoded.unwrap_or_default()
+}
+
 fn tmpdir(tag: &str) -> PathBuf {
     let mut b = [0u8; 8];
     getrandom::getrandom(&mut b).unwrap();
-    let d = std::env::temp_dir().join(format!("fundacad_fopen_{tag}_{}", hex(&b)));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = env::temp_dir().join(format!("fundacad_fopen_{tag}_{}", hex(&b)));
+    fs::create_dir_all(&d).unwrap();
     d
 }
 
@@ -45,7 +60,7 @@ fn wopts() -> WriteOptions {
 /// Two segmented blobs over many small groups, and five small ones.
 fn blobs() -> Vec<Vec<u8>> {
     let mut out = vec![text(4 * SEG, 1), text(5 * SEG + 123, 2)];
-    out.extend((0..5).map(|i| text(3000 + 700 * i, 10 + i as u32)));
+    out.extend((0..5).map(|i| text(3000 + 700 * i, 10 + u32::try_from(i).unwrap_or_default())));
     out
 }
 
@@ -95,9 +110,9 @@ fn open(path: &Path, blob_dir: &Path, threads: usize) -> Result<Opened, String> 
 
 fn assert_blobs(blob_dir: &Path, blobs: &[Vec<u8>]) {
     for b in blobs {
-        assert_eq!(&std::fs::read(blob_dir.join(format!("{}.bbrep", hash_hex(b)))).unwrap(), b);
+        assert_eq!(&fs::read(blob_dir.join(format!("{}.bbrep", hash_hex(b)))).unwrap(), b);
     }
-    assert_eq!(std::fs::read_dir(blob_dir).unwrap().count(), blobs.len(), "no stray files");
+    assert_eq!(fs::read_dir(blob_dir).unwrap().count(), blobs.len(), "no stray files");
 }
 
 fn geometry(entries: &[Entry], raw: &[u8]) -> Entry {
@@ -109,7 +124,8 @@ fn segmented(path: &Path, e: &Entry, row: &segments::Row, threads: usize) -> Res
     let file = File::open(path).unwrap();
     let (crcs, _) = read_crcs(&file, e)?;
     let mut out = Vec::new();
-    Ok(read_segmented(&file, e, row, &crcs, threads, &mut out)?.map(|_| out))
+    let read = SegmentedRead { file: &file, entry: e, row, crcs: &crcs, threads };
+    Ok(read_segmented(&read, &mut out)?.map(|_| out))
 }
 
 #[test]
@@ -145,11 +161,11 @@ fn repairs_on_the_fast_path_are_counted() {
     let entries = write_doc(&path, &blobs, None, &wopts());
     let e = geometry(&entries, &blobs[1]);
     let size = e.layout.shard_size as u64;
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
     for g in [0u64, 3, e.groups() - 1] {
-        bytes[(e.offset + g * e.shards_per_group() * size + 11) as usize] ^= 0x77;
+        bytes[usize_from_u64(e.offset + g * e.shards_per_group() * size + 11)] ^= 0x77;
     }
-    std::fs::write(&path, bytes).unwrap();
+    fs::write(&path, bytes).unwrap();
     let store = dir.join("blobs");
     assert_eq!(open(&path, &store, 4).unwrap().report.repaired_shards, 3);
     assert_blobs(&store, &blobs);
@@ -180,7 +196,7 @@ fn a_stale_index_opens_on_the_serial_path_and_a_save_writes_a_fresh_one() {
     assert_eq!(rows.len(), 2);
     let e = geometry(&entries, &blobs[0]);
     let (_, crc) = read_crcs(&File::open(&again).unwrap(), &e).unwrap();
-    assert!(segments::matches(&rows[0], e.kind, e.codec, &e.raw_hash, e.stored_len, e.raw_len, crc));
+    assert!(segments::matches(&rows[0], &e, crc));
 }
 
 #[test]
@@ -194,7 +210,7 @@ fn a_wrong_index_opens_correctly_every_way() {
     let mut edit = |name, f: &dyn Fn(&mut segments::Row)| {
         let mut r = row.clone();
         f(&mut r);
-        variants.push((name, segments::encode(&[r])));
+        variants.push((name, encode_segments(&[r])));
     };
     edit("crc", &|r| r.crc_table_crc ^= 1);
     edit("stored sum", &|r| r.segments[0].stored += 1);
@@ -212,10 +228,10 @@ fn a_wrong_index_opens_correctly_every_way() {
         r.segments[0].raw += 1;
         r.segments[1].raw -= 1;
     });
-    let mut bad_magic = segments::encode(std::slice::from_ref(&row));
+    let mut bad_magic = encode_segments(slice::from_ref(&row));
     bad_magic[0] ^= 1;
     variants.push(("magic", bad_magic));
-    let mut v2 = segments::encode(std::slice::from_ref(&row));
+    let mut v2 = encode_segments(slice::from_ref(&row));
     v2[4] = 2;
     variants.push(("version", v2));
 
@@ -246,11 +262,11 @@ fn an_index_damaged_beyond_its_parity_is_ignored() {
         .into_iter()
         .find(|e| e.kind == KIND_SEGMENTS)
         .unwrap();
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
     for i in 0..e.layout.parity_shards as u64 + 1 {
-        bytes[(e.offset + i * e.layout.shard_size as u64) as usize] ^= 0xFF;
+        bytes[usize_from_u64(e.offset + i * e.layout.shard_size as u64)] ^= 0xFF;
     }
-    std::fs::write(&path, bytes).unwrap();
+    fs::write(&path, bytes).unwrap();
     let store = dir.join("blobs");
     open(&path, &store, 4).unwrap();
     assert_blobs(&store, &blobs);
@@ -265,22 +281,22 @@ fn damage_beyond_parity_in_a_segmented_blob_fails_and_publishes_nothing() {
     let entries = write_doc(&path, &blobs, None, &wopts());
     let e = geometry(&entries, &blobs[0]);
     let size = e.layout.shard_size as u64;
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
     for i in 0..e.layout.parity_shards as u64 + 1 {
-        bytes[(e.offset + (e.shards_per_group() + i) * size) as usize] ^= 0xFF;
+        bytes[usize_from_u64(e.offset + (e.shards_per_group() + i) * size)] ^= 0xFF;
     }
-    std::fs::write(&path, bytes).unwrap();
+    fs::write(&path, bytes).unwrap();
     let store = dir.join("blobs");
     let err = open(&path, &store, 4).err().unwrap();
     assert!(err.contains("damaged"), "{err}");
-    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "the open stops at the first broken geometry");
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0, "the open stops at the first broken geometry");
 }
 
 #[test]
 fn redundant_segments_are_inflated_a_bounded_batch_at_a_time() {
     let dir = tmpdir("batches");
     let path = dir.join("doc.fundab");
-    let zeros = vec![vec![0u8; 3 * INFLATE_RAW_PER_THREAD as usize + 5 * SEG]];
+    let zeros = vec![vec![0u8; 3 * usize::try_from(INFLATE_RAW_PER_THREAD).unwrap_or(usize::MAX) + 5 * SEG]];
     let entries = write_doc(&path, &zeros, None, &wopts());
     let e = geometry(&entries, &zeros[0]);
     assert!(e.groups() <= 2, "the whole section fits in one window at 1 thread");
@@ -302,11 +318,11 @@ fn temporary_files_a_crashed_open_left_are_swept() {
     let blobs = blobs();
     write_doc(&path, &blobs, None, &wopts());
     let store = dir.join("blobs");
-    std::fs::create_dir_all(&store).unwrap();
-    let day_and_more = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+    fs::create_dir_all(&store).unwrap();
+    let day_and_more = time::SystemTime::now() - time::Duration::from_secs(25 * 60 * 60);
     let put = |name: &str, old: bool| {
         let p = store.join(name);
-        std::fs::write(&p, b"half").unwrap();
+        fs::write(&p, b"half").unwrap();
         if old {
             File::options().write(true).open(&p).unwrap().set_modified(day_and_more).unwrap();
         }
@@ -319,7 +335,7 @@ fn temporary_files_a_crashed_open_left_are_swept() {
     assert!(!crashed.exists());
     assert!(running.exists() && other.exists());
     for p in [running, other] {
-        std::fs::remove_file(p).unwrap();
+        fs::remove_file(p).unwrap();
     }
     assert_blobs(&store, &blobs);
 }
@@ -331,15 +347,15 @@ fn a_stored_blob_of_the_wrong_length_is_replaced_and_a_whole_one_kept() {
     let blobs = blobs();
     write_doc(&path, &blobs, None, &wopts());
     let store = dir.join("blobs");
-    std::fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&store).unwrap();
     let torn = store.join(format!("{}.bbrep", hash_hex(&blobs[0])));
-    std::fs::write(&torn, &blobs[0][..1000]).unwrap();
+    fs::write(&torn, &blobs[0][..1000]).unwrap();
     let kept = store.join(format!("{}.bbrep", hash_hex(&blobs[2])));
     let stand_in = vec![b'x'; blobs[2].len()];
-    std::fs::write(&kept, &stand_in).unwrap();
+    fs::write(&kept, &stand_in).unwrap();
     open(&path, &store, 4).unwrap();
-    assert_eq!(std::fs::read(&torn).unwrap(), blobs[0]);
-    assert_eq!(std::fs::read(&kept).unwrap(), stand_in);
+    assert_eq!(fs::read(&torn).unwrap(), blobs[0]);
+    assert_eq!(fs::read(&kept).unwrap(), stand_in);
 }
 
 #[test]
@@ -370,12 +386,12 @@ fn a_carried_section_already_kept_is_listed_in_file_order() {
     write_with(&mut File::create(&path).unwrap(), &sections, &wopts()).unwrap();
     assert_eq!(rows_of(&path).len(), 2);
     let carry = dir.join("carry");
-    std::fs::create_dir_all(&carry).unwrap();
-    std::fs::write(carry.join(format!("{}.bin", hash_hex(&a))), &a).unwrap();
+    fs::create_dir_all(&carry).unwrap();
+    fs::write(carry.join(format!("{}.bin", hash_hex(&a))), &a).unwrap();
     let opened = read_file_with(&path, &dir.join("blobs"), Some(&carry), &ReadOptions { threads: 4 }).unwrap();
     let names: Vec<&str> = opened.carried.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["later", "big"]);
-    assert_eq!(std::fs::read(carry.join(format!("{}.bin", hash_hex(&b)))).unwrap(), b);
+    assert_eq!(fs::read(carry.join(format!("{}.bin", hash_hex(&b)))).unwrap(), b);
 }
 
 #[test]
@@ -385,7 +401,7 @@ fn two_opens_of_the_same_file_at_once_leave_one_good_blob() {
     let blobs = blobs();
     write_doc(&path, &blobs, None, &wopts());
     let store = dir.join("blobs");
-    std::thread::scope(|s| {
+    thread::scope(|s| {
         let runs: Vec<_> = (0..3).map(|_| s.spawn(|| open(&path, &store, 2).map(|_| ()))).collect();
         for r in runs {
             r.join().unwrap().unwrap();
@@ -396,7 +412,7 @@ fn two_opens_of_the_same_file_at_once_leave_one_good_blob() {
 
 #[test]
 fn a_segment_over_the_batch_budget_is_inflated_alone() {
-    let cap = INFLATE_RAW_PER_THREAD as usize;
+    let cap = usize::try_from(INFLATE_RAW_PER_THREAD).unwrap_or(usize::MAX);
     let spans = [(0, 1, cap / 2), (1, 2, cap / 2), (2, 3, cap + 1), (3, 4, 1), (4, 5, 1)];
     let lens: Vec<usize> = inflate_batches(&spans, 1).iter().map(|b| b.len()).collect();
     assert_eq!(lens, [2, 1, 2]);

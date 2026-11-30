@@ -11,10 +11,18 @@
 //! mesh/<key>.bin       DEFLATE(1), packed f32/u32; optional, skippable
 //! ```
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use crate::fnda;
+use crate::json_doc;
+use collections::BTreeMap;
+use fs::File;
+use io::{Read, Seek, Write};
+use path::{Path, PathBuf};
+use std::collections;
+use std::env;
+use std::fs;
+use std::io;
+use std::path;
+use std::time;
 
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
@@ -65,7 +73,6 @@ pub struct Manifest {
 
 /// The content hash of a blob, taken once on the bytes as first produced. Production code only verifies hashes while
 /// streaming; this pins the digest the format uses, checked by `hash_matches_python`.
-#[allow(dead_code)]
 pub fn hash_bytes(data: &[u8]) -> String {
     let mut h = Blake2b128::new();
     h.update(data);
@@ -79,12 +86,12 @@ fn hex(bytes: &[u8]) -> String {
 /// True if `path` is a packaged document, format 2 or the older ZIP, rather than
 /// a legacy plain-JSON one. Cheap: reads the first bytes.
 pub fn looks_like_container(path: &Path) -> bool {
-    crate::fnda::looks_like_fnda(path) || looks_like_zip(path)
+    fnda::looks_like_fnda(path) || looks_like_zip(path)
 }
 
 fn looks_like_zip(path: &Path) -> bool {
     let mut buf = [0u8; 2];
-    File::open(path).and_then(|mut f| f.read_exact(&mut buf)).map(|_| &buf == b"PK").unwrap_or(false)
+    File::open(path).and_then(|mut f| f.read_exact(&mut buf)).is_ok_and(|_| &buf == b"PK")
 }
 
 pub fn is_safe_key(key: &str) -> bool {
@@ -123,41 +130,47 @@ fn uuid_hex() -> String {
     // Failure here would mean no entropy source at all; a timestamp is a fine
     // fallback for a name that only has to be unique within one directory.
     if getrandom::getrandom(&mut b).is_err() {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        b[..16].copy_from_slice(&t.to_le_bytes()[..16.min(16)]);
+        let t = time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        b[..16].copy_from_slice(&t.to_le_bytes()[..16]);
     }
     hex(&b)
 }
 
 /// Publish a document at `dest` in the current format (format 2, fnda.rs),
 /// atomically: built at a sibling temp path, fsynced, then renamed over the target.
-pub fn write_container(
-    dest: &Path,
-    document_json: &str,
-    blob_paths: &BTreeMap<String, PathBuf>,
-    mesh_paths: &BTreeMap<String, PathBuf>,
-    carried: &[(crate::fnda::Carried, PathBuf)],
-    app: &str,
-) -> Result<Manifest, String> {
-    let info = crate::fnda::json_to_cbor(&serde_json::json!({ "app": app, "hashAlg": HASH_ALG }).to_string())?;
-    let document = crate::fnda::json_to_cbor(document_json)?;
+pub struct WriteRequest<'a> {
+    pub document_json: &'a str,
+    pub blob_paths: &'a BTreeMap<String, PathBuf>,
+    pub mesh_paths: &'a BTreeMap<String, PathBuf>,
+    pub carried: &'a [(fnda::Carried, PathBuf)],
+    pub app: &'a str,
+}
+
+pub fn write_container(dest: &Path, request: &WriteRequest<'_>) -> Result<Manifest, String> {
+    let WriteRequest { document_json, blob_paths, mesh_paths, carried, app } = request;
+    let info = fnda::json_to_cbor(&serde_json::json!({ "app": app, "hashAlg": HASH_ALG }).to_string())?;
+    let document = fnda::json_to_cbor(document_json)?;
     let meshes: BTreeMap<String, PathBuf> =
         mesh_paths.iter().filter(|(k, p)| is_safe_key(k) && p.exists()).map(|(k, p)| (k.clone(), p.clone())).collect();
-    let carried: Vec<(crate::fnda::Carried, PathBuf)> = carried.iter().filter(|(_, p)| p.exists()).cloned().collect();
+    let carried: Vec<(fnda::Carried, PathBuf)> = carried.iter().filter(|(_, p)| p.exists()).cloned().collect();
     for src in blob_paths.values() {
-        std::fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?;
+        fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?;
     }
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
     let tmp = temp_sibling(dest);
-    let build = || -> Result<Vec<crate::fnda::Entry>, String> {
-        let mut file = std::io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
-        let entries = crate::fnda::write(
+    let build = || -> Result<Vec<fnda::Entry>, String> {
+        let mut file = io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
+        let entries = fnda::write(
             &mut file,
-            &crate::fnda::document_sections(&info, &document, blob_paths, &meshes, &carried),
+            &fnda::document_sections(
+                &info,
+                &document,
+                &fnda::SectionFiles { blobs: blob_paths, meshes: &meshes, carried: &carried },
+            ),
         )?;
         let file = file.into_inner().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
@@ -166,12 +179,12 @@ pub fn write_container(
     let entries = match build() {
         Ok(e) => e,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     };
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
     if let Some(parent) = dest.parent() {
@@ -181,19 +194,19 @@ pub fn write_container(
 }
 
 /// The manifest a format 2 file implies, for callers written against the ZIP one.
-fn manifest_of(entries: &[crate::fnda::Entry], app: &str) -> Manifest {
+fn manifest_of(entries: &[fnda::Entry], app: &str) -> Manifest {
     Manifest {
         container: CONTAINER_VERSION,
         hash_alg: HASH_ALG.to_string(),
         app: app.to_string(),
         blobs: entries
             .iter()
-            .filter(|e| e.kind == crate::fnda::KIND_GEOMETRY)
+            .filter(|e| e.kind == fnda::KIND_GEOMETRY)
             .map(|e| BlobRow { entry: format!("geom/{}.bbrep", e.name), hash: e.name.clone(), bytes: e.raw_len })
             .collect(),
         meshes: entries
             .iter()
-            .filter(|e| e.kind == crate::fnda::KIND_MESH)
+            .filter(|e| e.kind == fnda::KIND_MESH)
             .map(|e| MeshRow { entry: format!("mesh/{}.bin", e.name), key: e.name.clone(), bytes: e.raw_len })
             .collect(),
     }
@@ -202,13 +215,8 @@ fn manifest_of(entries: &[crate::fnda::Entry], app: &str) -> Manifest {
 /// Publish a ZIP container (format 1) at `dest`, atomically. The app no longer writes it; kept so the old file reader
 /// stays tested against real ones. `blob_paths` maps hash to a path with exactly the hashed bytes; `mesh_paths` is an
 /// optional reopen cache. Built at a sibling temp path, fsynced, then renamed, so a crash never leaves a torn file.
-pub fn write_zip_container(
-    dest: &Path,
-    document_json: &str,
-    blob_paths: &BTreeMap<String, PathBuf>,
-    mesh_paths: &BTreeMap<String, PathBuf>,
-    app: &str,
-) -> Result<Manifest, String> {
+pub fn write_zip_container(dest: &Path, request: &WriteRequest<'_>) -> Result<Manifest, String> {
+    let WriteRequest { document_json, blob_paths, mesh_paths, app, .. } = request;
     let mut manifest = Manifest {
         container: CONTAINER_VERSION,
         hash_alg: HASH_ALG.to_string(),
@@ -216,13 +224,12 @@ pub fn write_zip_container(
         blobs: Vec::new(),
         meshes: Vec::new(),
     };
-    for (h, src) in blob_paths {
-        let bytes =
-            std::fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?.len();
+    for (h, src) in *blob_paths {
+        let bytes = fs::metadata(src).map_err(|e| format!("could not read geometry {}: {e}", src.display()))?.len();
         manifest.blobs.push(BlobRow { entry: format!("geom/{h}.bbrep"), hash: h.clone(), bytes });
     }
-    for (k, src) in mesh_paths {
-        let bytes = match std::fs::metadata(src) {
+    for (k, src) in *mesh_paths {
+        let bytes = match fs::metadata(src) {
             Ok(m) => m.len(),
             Err(_) => continue, // a cache entry that vanished is not an error
         };
@@ -231,7 +238,7 @@ pub fn write_zip_container(
 
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
     let tmp = temp_sibling(dest);
@@ -273,11 +280,11 @@ pub fn write_zip_container(
     };
 
     if let Err(e) = build() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
     if let Some(parent) = dest.parent() {
@@ -288,41 +295,34 @@ pub fn write_zip_container(
 
 /// Write a document in the format its extension names. A JSON file has no
 /// sections, so `carried` is written to a binary one only.
-pub fn write_document(
-    dest: &Path,
-    document_json: &str,
-    blob_paths: &BTreeMap<String, PathBuf>,
-    mesh_paths: &BTreeMap<String, PathBuf>,
-    carried: &[(crate::fnda::Carried, PathBuf)],
-    app: &str,
-) -> Result<(), String> {
-    if crate::json_doc::is_binary_doc_path(dest) {
-        write_container(dest, document_json, blob_paths, mesh_paths, carried, app).map(|_| ())
+pub fn write_document(dest: &Path, request: &WriteRequest<'_>) -> Result<(), String> {
+    if json_doc::is_binary_doc_path(dest) {
+        write_container(dest, request).map(|_| ())
     } else {
-        crate::json_doc::write_json_document(dest, document_json, blob_paths)
+        json_doc::write_json_document(dest, request.document_json, request.blob_paths)
     }
 }
 
 /// Open any document, whatever its extension says: the format is read from the
 /// bytes, so a binary file renamed to `.funda` still opens.
-pub fn open_document_checked(path: &Path, blob_dir: &Path) -> Result<(String, crate::fnda::RepairReport), String> {
+pub fn open_document_checked(path: &Path, blob_dir: &Path) -> Result<(String, fnda::RepairReport), String> {
     if looks_like_container(path) {
         return read_container_checked(path, blob_dir).map(|(doc, _, report)| (doc, report));
     }
-    crate::json_doc::read_json_document(path, blob_dir).map(|doc| (doc, crate::fnda::RepairReport::default()))
+    json_doc::read_json_document(path, blob_dir).map(|doc| (doc, fnda::RepairReport::default()))
 }
 
 pub struct OpenedFile {
     pub document: String,
-    pub report: crate::fnda::RepairReport,
-    pub carried: Vec<crate::fnda::Carried>,
+    pub report: fnda::RepairReport,
+    pub carried: Vec<fnda::Carried>,
 }
 
 /// `open_document_checked`, also copying the sections of a kind this version
 /// does not read into `carry_dir`, so a save can write them back.
 pub fn open_document_full(path: &Path, blob_dir: &Path, carry_dir: Option<&Path>) -> Result<OpenedFile, String> {
-    if crate::fnda::looks_like_fnda(path) {
-        let o = crate::fnda::read_file(path, blob_dir, carry_dir)?;
+    if fnda::looks_like_fnda(path) {
+        let o = fnda::read_file(path, blob_dir, carry_dir)?;
         return Ok(OpenedFile { document: o.document_json, report: o.report, carried: o.carried });
     }
     let (document, report) = open_document_checked(path, blob_dir)?;
@@ -331,25 +331,25 @@ pub fn open_document_full(path: &Path, blob_dir: &Path, carry_dir: Option<&Path>
 
 pub struct OpenedBytes {
     pub document: String,
-    pub report: crate::fnda::RepairReport,
-    pub carried: Vec<crate::fnda::Carried>,
+    pub report: fnda::RepairReport,
+    pub carried: Vec<fnda::Carried>,
     pub was_container: bool,
 }
 
 /// `open_document_checked` for a document held as bytes with no path, like a file dropped on a webview that does not
 /// name its paths. The readers need a seekable file, so the bytes are staged in a temp file first.
 pub fn open_document_bytes(bytes: &[u8], blob_dir: &Path, carry_dir: Option<&Path>) -> Result<OpenedBytes, String> {
-    let staged = std::env::temp_dir().join(format!("fundacad-open-{}.tmp", uuid_hex()));
-    std::fs::write(&staged, bytes).map_err(|e| format!("could not stage the document for opening ({e})"))?;
+    let staged = env::temp_dir().join(format!("fundacad-open-{}.tmp", uuid_hex()));
+    fs::write(&staged, bytes).map_err(|e| format!("could not stage the document for opening ({e})"))?;
     let was_container = looks_like_container(&staged);
     let opened = open_document_full(&staged, blob_dir, carry_dir);
-    let _ = std::fs::remove_file(&staged);
+    let _ = fs::remove_file(&staged);
     opened.map(|o| OpenedBytes { document: o.document, report: o.report, carried: o.carried, was_container })
 }
 
 fn copy_into<W: Write + Seek>(z: &mut zip::ZipWriter<W>, src: &Path) -> Result<(), String> {
     let mut f = File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    std::io::copy(&mut f, z).map_err(|e| e.to_string())?;
+    io::copy(&mut f, z).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -412,24 +412,21 @@ pub fn read_container(path: &Path, blob_dir: &Path) -> Result<(String, Manifest)
 }
 
 /// As `read_container`, also saying what had to be repaired on the way in.
-pub fn read_container_checked(
-    path: &Path,
-    blob_dir: &Path,
-) -> Result<(String, Manifest, crate::fnda::RepairReport), String> {
-    if crate::fnda::looks_like_fnda(path) {
-        let opened = crate::fnda::read_file(path, blob_dir, None)?;
+pub fn read_container_checked(path: &Path, blob_dir: &Path) -> Result<(String, Manifest, fnda::RepairReport), String> {
+    if fnda::looks_like_fnda(path) {
+        let opened = fnda::read_file(path, blob_dir, None)?;
         let manifest = manifest_of(&opened.entries, "");
         return Ok((opened.document_json, manifest, opened.report));
     }
-    read_zip_container(path, blob_dir).map(|(doc, manifest)| (doc, manifest, crate::fnda::RepairReport::default()))
+    read_zip_container(path, blob_dir).map(|(doc, manifest)| (doc, manifest, fnda::RepairReport::default()))
 }
 
 fn read_zip_container(path: &Path, blob_dir: &Path) -> Result<(String, Manifest), String> {
     let manifest = read_manifest(path)?;
-    if !manifest.blobs.iter().all(|row| crate::json_doc::is_hash(&row.hash)) || rows_share_an_entry(&manifest.blobs) {
+    if !manifest.blobs.iter().all(|row| json_doc::is_hash(&row.hash)) || rows_share_an_entry(&manifest.blobs) {
         return Err("This document is damaged and cannot be opened.".to_string());
     }
-    std::fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
 
     let mut z = open_archive(path)?;
     let mut document_json = String::new();
@@ -443,7 +440,10 @@ fn read_zip_container(path: &Path, blob_dir: &Path) -> Result<(String, Manifest)
         if final_path.exists() {
             continue; // same hash => same bytes; nothing to do
         }
-        extract_verified(&mut z, &row.entry, &row.hash, &final_path, blob_dir)?;
+        extract_verified(
+            &mut z,
+            &VerifiedBlob { entry: &row.entry, hash: &row.hash, path: &final_path, dir: blob_dir },
+        )?;
     }
 
     Ok((document_json, manifest))
@@ -456,13 +456,15 @@ fn rows_share_an_entry(rows: &[BlobRow]) -> bool {
     rows.iter().any(|row| *hash_of.entry(&row.entry).or_insert(&row.hash) != row.hash)
 }
 
-fn extract_verified(
-    z: &mut zip::ZipArchive<File>,
-    entry: &str,
-    want_hash: &str,
-    final_path: &Path,
-    dest_dir: &Path,
-) -> Result<(), String> {
+struct VerifiedBlob<'a> {
+    entry: &'a str,
+    hash: &'a str,
+    path: &'a Path,
+    dir: &'a Path,
+}
+
+fn extract_verified(z: &mut zip::ZipArchive<File>, blob: &VerifiedBlob<'_>) -> Result<(), String> {
+    let VerifiedBlob { entry, hash: want_hash, path: final_path, dir: dest_dir } = blob;
     let tmp = temp_sibling(final_path);
     let mut run = || -> Result<(), String> {
         let mut src =
@@ -480,7 +482,7 @@ fn extract_verified(
         }
         out.flush().map_err(|e| e.to_string())?;
         out.sync_all().map_err(|e| e.to_string())?;
-        if hex(&h.finalize()) != want_hash {
+        if hex(&h.finalize()) != *want_hash {
             return Err("This document's geometry does not match its manifest, the file \
                         is damaged or was modified. Opening it was refused rather than \
                         showing you the wrong shape."
@@ -489,11 +491,11 @@ fn extract_verified(
         Ok(())
     };
     if let Err(e) = run() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, final_path) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = fs::rename(&tmp, final_path) {
+        let _ = fs::remove_file(&tmp);
         return Err(e.to_string());
     }
     fsync_dir(dest_dir);
@@ -505,8 +507,8 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("fundacad_container_{tag}_{}", uuid_hex()));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = env::temp_dir().join(format!("fundacad_container_{tag}_{}", uuid_hex()));
+        fs::create_dir_all(&d).unwrap();
         d
     }
 
@@ -544,9 +546,9 @@ mod tests {
         let out = dir.join("blobs");
         read_container(&evil, &out).unwrap();
         let names: Vec<_> =
-            std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![format!("{h}.bbrep")], "nothing escaped the store");
         assert!(!is_safe_key("../../pwned"));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

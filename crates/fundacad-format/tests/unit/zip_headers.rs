@@ -3,6 +3,9 @@
 
 use fundacad_format::container::*;
 use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const LOCAL: &[u8; 4] = b"PK\x03\x04";
@@ -13,10 +16,10 @@ const DAMAGED: &str = "This document is damaged and cannot be opened.";
 
 fn scratch(tag: &str) -> PathBuf {
     let mut b = [0u8; 8];
-    getrandom::getrandom(&mut b).unwrap();
+    assert!(getrandom::getrandom(&mut b).is_ok(), "obtain test randomness");
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let d = std::env::temp_dir().join(format!("fundacad_zip_headers_{tag}_{hex}"));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = env::temp_dir().join(format!("fundacad_zip_headers_{tag}_{hex}"));
+    assert!(fs::create_dir_all(&d).is_ok(), "create test directory");
     d
 }
 
@@ -35,20 +38,37 @@ fn doc_json(hash: &str) -> String {
 const DECOY_DOC: &[u8] = br#"{"version":5,"features":[]}"#;
 
 /// One blob and one mesh whose entry `mesh/abcd.bin` is as long as `document.json`.
-fn written(dir: &Path) -> PathBuf {
+fn written(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let data = blob_bytes();
     let blob = dir.join("a.bin");
-    std::fs::write(&blob, &data).unwrap();
+    assert!(fs::write(&blob, &data).is_ok(), "write test fixture");
     let mesh = dir.join("m.bin");
-    std::fs::write(&mesh, DECOY_DOC).unwrap();
+    assert!(fs::write(&mesh, DECOY_DOC).is_ok(), "write test fixture");
     let blobs = BTreeMap::from([(hash_bytes(&data), blob)]);
     let meshes = BTreeMap::from([("abcd".to_string(), mesh)]);
     let dest = dir.join("part.funda");
-    write_zip_container(&dest, &doc_json(&hash_bytes(&data)), &blobs, &meshes, "test").unwrap();
-    dest
+    write_zip_container(
+        &dest,
+        &WriteRequest {
+            document_json: &doc_json(&hash_bytes(&data)),
+            blob_paths: &blobs,
+            mesh_paths: &meshes,
+            carried: &[],
+            app: "test",
+        },
+    )?;
+    Ok(dest)
 }
 
-fn rename(bytes: &mut [u8], signature: &[u8; 4], name_at: usize, from: &str, to: &str) {
+struct ZipName<'a> {
+    signature: &'a [u8; 4],
+    offset: usize,
+    from: &'a str,
+    to: &'a str,
+}
+
+fn rename(bytes: &mut [u8], name: ZipName<'_>) {
+    let ZipName { signature, offset: name_at, from, to } = name;
     assert_eq!(from.len(), to.len(), "a rename in place keeps every offset");
     let at = (0..bytes.len() - name_at - from.len())
         .find(|&p| &bytes[p..p + 4] == signature && &bytes[p + name_at..p + name_at + from.len()] == from.as_bytes())
@@ -57,32 +77,37 @@ fn rename(bytes: &mut [u8], signature: &[u8; 4], name_at: usize, from: &str, to:
 }
 
 #[test]
-fn a_local_header_naming_another_file_than_the_central_directory_is_refused() {
+fn a_local_header_naming_another_file_than_the_central_directory_is_refused() -> Result<(), Box<dyn Error>> {
     let dir = scratch("renamed");
-    let path = written(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
-    rename(&mut bytes, LOCAL, LOCAL_NAME_AT, "document.json", "decoyent.json");
-    std::fs::write(&path, &bytes).unwrap();
+    let path = written(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
+    rename(&mut bytes, ZipName { signature: LOCAL, offset: LOCAL_NAME_AT, from: "document.json", to: "decoyent.json" });
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
 
     let opened = read_container(&path, &dir.join("blobs"));
     assert_eq!(opened.map(|(doc, _)| doc), Err(DAMAGED.to_string()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 /// Two central directory entries named `document.json`: a streaming reader takes the first, a lookup by name may take
 /// the second.
 #[test]
-fn a_second_entry_under_the_document_name_is_refused() {
+fn a_second_entry_under_the_document_name_is_refused() -> Result<(), Box<dyn Error>> {
     let dir = scratch("twice");
-    let path = written(&dir);
-    let mut bytes = std::fs::read(&path).unwrap();
-    rename(&mut bytes, LOCAL, LOCAL_NAME_AT, "mesh/abcd.bin", "document.json");
-    rename(&mut bytes, CENTRAL, CENTRAL_NAME_AT, "mesh/abcd.bin", "document.json");
-    std::fs::write(&path, &bytes).unwrap();
+    let path = written(&dir)?;
+    let mut bytes = fs::read(&path).unwrap();
+    rename(&mut bytes, ZipName { signature: LOCAL, offset: LOCAL_NAME_AT, from: "mesh/abcd.bin", to: "document.json" });
+    rename(
+        &mut bytes,
+        ZipName { signature: CENTRAL, offset: CENTRAL_NAME_AT, from: "mesh/abcd.bin", to: "document.json" },
+    );
+    assert!(fs::write(&path, &bytes).is_ok(), "write test fixture");
 
     let opened = read_container(&path, &dir.join("blobs"));
     assert_eq!(opened.map(|(doc, _)| doc), Err(DAMAGED.to_string()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 /// Every container saved before the move to zip 9 was written by zip 4, and the header checks must still open it.
@@ -93,7 +118,7 @@ fn a_container_zip_4_wrote_still_opens() {
     let h = hash_bytes(&blob_bytes());
     assert_eq!(doc, doc_json(&h));
     assert_eq!(manifest.blobs.len(), 1);
-    assert_eq!(std::fs::read(dir.join("blobs").join(format!("{h}.bbrep"))).unwrap(), blob_bytes());
+    assert_eq!(fs::read(dir.join("blobs").join(format!("{h}.bbrep"))).unwrap(), blob_bytes());
     assert!(!dir.join("meshes").exists(), "an open extracts no mesh");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }

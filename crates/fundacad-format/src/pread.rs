@@ -1,11 +1,13 @@
 //! Positioned reads, so several readers can share a file without a cursor.
 
-use std::fs::File;
+use fs::File;
+use std::fs;
 use std::io;
+use std::os::unix::fs as unix_fs;
 
 #[cfg(unix)]
 fn read_once(f: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(f, buf, offset)
+    unix_fs::FileExt::read_at(f, buf, offset)
 }
 
 #[cfg(windows)]
@@ -43,13 +45,15 @@ pub fn read_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::process;
 
     #[test]
     fn reads_at_an_offset_and_stops_at_the_end() {
-        let dir = std::env::temp_dir().join(format!("fundacad_pread_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = env::temp_dir().join(format!("fundacad_pread_{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.bin");
-        std::fs::write(&path, (0..100u8).collect::<Vec<_>>()).unwrap();
+        fs::write(&path, (0..100u8).collect::<Vec<_>>()).unwrap();
         let f = File::open(&path).unwrap();
         let mut buf = [0u8; 10];
         assert_eq!(read_at(&f, &mut buf, 20).unwrap(), 10);
@@ -59,6 +63,6 @@ mod tests {
         assert_eq!(read_at(&f, &mut buf, 100).unwrap(), 0);
         assert_eq!(read_at(&f, &mut buf, 1000).unwrap(), 0);
         drop(f);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

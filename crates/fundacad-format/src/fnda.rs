@@ -3,12 +3,19 @@
 //! reader rebuilds damaged shards from parity and proves the section by its BLAKE2b hash. The header and the section
 //! table are each stored twice, so losing the start or the end of the file is survivable.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use crate::json_doc;
+use collections::{BTreeMap, HashMap};
+use fs::File;
+use io::{BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use path::{Path, PathBuf};
+use std::collections;
+use std::fs;
+use std::io;
+use std::path;
+use std::process;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time;
+use time::Duration;
 
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
@@ -56,7 +63,11 @@ pub fn fit_layout(most: Layout, stored_len: u64) -> Layout {
     let k_max = most.data_shards as u64;
     let shard = stored_len.div_ceil(k_max).clamp(MIN_SHARD as u64, most.shard_size as u64);
     let k = stored_len.div_ceil(shard).clamp(1, k_max);
-    Layout { shard_size: shard as u32, data_shards: k as u16, parity_shards: most.parity_shards }
+    Layout {
+        shard_size: u32::try_from(shard).unwrap_or(most.shard_size),
+        data_shards: u16::try_from(k).unwrap_or(most.data_shards),
+        parity_shards: most.parity_shards,
+    }
 }
 
 /// Cap on what one section may expand to, checked against the declared sizes
@@ -112,10 +123,8 @@ pub fn looks_like_fnda(path: &Path) -> bool {
         return true;
     }
     // Damaged first bytes leave the trailer, which `read_index` falls back to.
-    let mut tail = [0u8; HEADER_LEN as usize];
-    f.seek(SeekFrom::End(-(HEADER_LEN as i64))).is_ok()
-        && f.read_exact(&mut tail).is_ok()
-        && parse_header(&tail, TAIL_MAGIC).is_some()
+    let mut tail = [0u8; 64];
+    f.seek(SeekFrom::End(-64)).is_ok() && f.read_exact(&mut tail).is_ok() && parse_header(&tail, TAIL_MAGIC).is_some()
 }
 
 /// A section to write: where its raw bytes come from.
@@ -172,7 +181,7 @@ pub fn write_with<W: Write + Seek>(
     sections: &[SectionSpec],
     o: &WriteOptions,
 ) -> Result<Vec<Entry>, String> {
-    out.write_all(&[0u8; HEADER_LEN as usize]).map_err(io)?;
+    out.write_all(&[0u8; 64]).map_err(io)?;
     let mut entries = Vec::with_capacity(sections.len() + 1);
     let mut rows = Vec::new();
     // An index is never carried: it would describe the sections of another write.
@@ -182,7 +191,7 @@ pub fn write_with<W: Write + Seek>(
         rows.extend(row);
     }
     if !rows.is_empty() {
-        let index = segments::encode(&rows);
+        let index = segments::encode(&rows)?;
         let spec = SectionSpec {
             kind: KIND_SEGMENTS,
             name: "segments".into(),
@@ -191,21 +200,23 @@ pub fn write_with<W: Write + Seek>(
         };
         entries.push(write_section(out, &spec, o)?.0);
     }
-    let table = encode_table(&entries);
+    let table = encode_table(&entries)?;
     let table_crc = crc32fast::hash(&table);
     let table_a = out.stream_position().map_err(io)?;
     out.write_all(&table).map_err(io)?;
     let table_b = out.stream_position().map_err(io)?;
     out.write_all(&table).map_err(io)?;
-    let header = encode_header(MAGIC, table_a, table_b, table.len() as u64, table_crc);
-    out.write_all(&encode_header(TAIL_MAGIC, table_a, table_b, table.len() as u64, table_crc)).map_err(io)?;
+    let table_len = u64::try_from(table.len()).map_err(|e| e.to_string())?;
+    let index = Header { table_a, table_b, table_len, table_crc };
+    let header = encode_header(MAGIC, index);
+    out.write_all(&encode_header(TAIL_MAGIC, index)).map_err(io)?;
     out.seek(SeekFrom::Start(0)).map_err(io)?;
     out.write_all(&header).map_err(io)?;
     out.flush().map_err(io)?;
     Ok(entries)
 }
 
-fn io(e: std::io::Error) -> String {
+fn io(e: io::Error) -> String {
     e.to_string()
 }
 
@@ -229,7 +240,7 @@ impl<'a> RawFeed<'a> {
 
     fn len(&self) -> u64 {
         match self {
-            RawFeed::Bytes(b) => b.len() as u64,
+            RawFeed::Bytes(b) => u64::try_from(b.len()).unwrap_or(u64::MAX),
             RawFeed::File(_, len) => *len,
         }
     }
@@ -238,7 +249,7 @@ impl<'a> RawFeed<'a> {
     fn next<'b>(&'b mut self, at: u64, n: usize, buf: &'b mut Vec<u8>) -> Result<&'b [u8], String> {
         match self {
             RawFeed::Bytes(b) => {
-                let from = (at as usize).min(b.len());
+                let from = usize::try_from(at).unwrap_or(usize::MAX).min(b.len());
                 Ok(&b[from..(from + n).min(b.len())])
             }
             RawFeed::File(f, _) => {
@@ -275,9 +286,11 @@ fn write_section<W: Write + Seek>(
     let mut buf = Vec::new();
     let stored: Vec<u8> = if segmented {
         let window = seg * 4 * o.threads.max(1);
-        let mut stored = Vec::with_capacity((total / 2) as usize);
+        let capacity = usize::try_from(total / 2).map_err(|_| "section is too large for this platform")?;
+        let mut stored = Vec::with_capacity(capacity);
         while raw_len < total {
-            let want = window.min((total - raw_len) as usize);
+            let remaining = usize::try_from(total - raw_len).unwrap_or(usize::MAX);
+            let want = window.min(remaining);
             let chunk = feed.next(raw_len, want, &mut buf)?;
             if chunk.len() != want {
                 return Err(format!("{} changed while it was being saved", spec.name));
@@ -290,7 +303,9 @@ fn write_section<W: Write + Seek>(
                 par::map_indexed(pieces.len(), o.threads, |i| segments::compress(pieces[i], ends && i == last));
             for (piece, s) in pieces.iter().zip(packed) {
                 let s = s.map_err(io)?;
-                segs.push(segments::Segment { stored: s.len() as u32, raw: piece.len() as u32 });
+                let stored_len = u32::try_from(s.len()).map_err(|e| e.to_string())?;
+                let raw_len = u32::try_from(piece.len()).map_err(|e| e.to_string())?;
+                segs.push(segments::Segment { stored: stored_len, raw: raw_len });
                 stored.extend_from_slice(&s);
             }
             raw_len += want as u64;
@@ -329,7 +344,8 @@ fn write_section<W: Write + Seek>(
     let size = layout.shard_size as usize;
     let per_group = size * layout.data_shards as usize;
     let mut crc_table: Vec<u8> = Vec::new();
-    for g in 0..entry.groups() as usize {
+    let group_count = usize::try_from(entry.groups()).map_err(|_| DAMAGED.to_string())?;
+    for g in 0..group_count {
         let start = g * per_group;
         let mut shards: Vec<Vec<u8>> = (0..layout.data_shards as usize + layout.parity_shards as usize)
             .map(|i| {
@@ -360,34 +376,30 @@ fn write_section<W: Write + Seek>(
     Ok((entry, row))
 }
 
-fn encode_header(
-    magic: &[u8; 8],
-    table_a: u64,
-    table_b: u64,
-    table_len: u64,
-    table_crc: u32,
-) -> [u8; HEADER_LEN as usize] {
-    let mut h = [0u8; HEADER_LEN as usize];
+fn encode_header(magic: &[u8; 8], header: Header) -> [u8; 64] {
+    let mut h = [0u8; 64];
     h[0..8].copy_from_slice(magic);
     h[8..10].copy_from_slice(&MAJOR.to_le_bytes());
     h[10..12].copy_from_slice(&MINOR.to_le_bytes());
-    h[16..24].copy_from_slice(&table_a.to_le_bytes());
-    h[24..32].copy_from_slice(&table_b.to_le_bytes());
-    h[32..40].copy_from_slice(&table_len.to_le_bytes());
-    h[40..44].copy_from_slice(&table_crc.to_le_bytes());
+    h[16..24].copy_from_slice(&header.table_a.to_le_bytes());
+    h[24..32].copy_from_slice(&header.table_b.to_le_bytes());
+    h[32..40].copy_from_slice(&header.table_len.to_le_bytes());
+    h[40..44].copy_from_slice(&header.table_crc.to_le_bytes());
     let crc = crc32fast::hash(&h[0..56]);
     h[56..60].copy_from_slice(&crc.to_le_bytes());
     h
 }
 
-fn encode_table(entries: &[Entry]) -> Vec<u8> {
+fn encode_table(entries: &[Entry]) -> Result<Vec<u8>, String> {
     let mut t = Vec::new();
     t.extend_from_slice(TABLE_MAGIC);
-    t.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let entry_count = u32::try_from(entries.len()).map_err(|e| e.to_string())?;
+    t.extend_from_slice(&entry_count.to_le_bytes());
     for e in entries {
         t.push(e.kind);
         t.push(e.codec);
-        t.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+        let name_len = u16::try_from(e.name.len()).map_err(|e| e.to_string())?;
+        t.extend_from_slice(&name_len.to_le_bytes());
         t.extend_from_slice(e.name.as_bytes());
         t.extend_from_slice(&e.offset.to_le_bytes());
         t.extend_from_slice(&e.stored_len.to_le_bytes());
@@ -397,9 +409,10 @@ fn encode_table(entries: &[Entry]) -> Vec<u8> {
         t.extend_from_slice(&e.layout.data_shards.to_le_bytes());
         t.extend_from_slice(&e.layout.parity_shards.to_le_bytes());
     }
-    t
+    Ok(t)
 }
 
+#[derive(Clone, Copy)]
 struct Header {
     table_a: u64,
     table_b: u64,
@@ -408,18 +421,18 @@ struct Header {
 }
 
 fn parse_header(h: &[u8], magic: &[u8; 8]) -> Option<Header> {
-    if h.len() < HEADER_LEN as usize || &h[0..8] != magic {
+    if h.len() < 64 || &h[0..8] != magic {
         return None;
     }
     let crc = u32::from_le_bytes(h[56..60].try_into().ok()?);
     if crc32fast::hash(&h[0..56]) != crc {
         return None;
     }
-    let u64at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+    let u64at = |i: usize| Some(u64::from_le_bytes(h.get(i..i + 8)?.try_into().ok()?));
     Some(Header {
-        table_a: u64at(16),
-        table_b: u64at(24),
-        table_len: u64at(32),
+        table_a: u64at(16)?,
+        table_b: u64at(24)?,
+        table_len: u64at(32)?,
         table_crc: u32::from_le_bytes(h[40..44].try_into().ok()?),
     })
 }
@@ -489,7 +502,7 @@ pub fn read_index(f: &mut File, report: &mut RepairReport) -> Result<Vec<Entry>,
     if len < HEADER_LEN * 2 {
         return Err(DAMAGED.to_string());
     }
-    let mut head = vec![0u8; HEADER_LEN as usize];
+    let mut head = vec![0u8; 64];
     f.seek(SeekFrom::Start(0)).map_err(io)?;
     f.read_exact(&mut head).map_err(io)?;
     if &head[0..8] == MAGIC && major_of(&head) > MAJOR {
@@ -498,7 +511,7 @@ pub fn read_index(f: &mut File, report: &mut RepairReport) -> Result<Vec<Entry>,
             major_of(&head)
         ));
     }
-    let mut tail = vec![0u8; HEADER_LEN as usize];
+    let mut tail = vec![0u8; 64];
     f.seek(SeekFrom::Start(len - HEADER_LEN)).map_err(io)?;
     f.read_exact(&mut tail).map_err(io)?;
 
@@ -512,7 +525,8 @@ pub fn read_index(f: &mut File, report: &mut RepairReport) -> Result<Vec<Entry>,
             if off.saturating_add(h.table_len) > len {
                 continue;
             }
-            let mut t = vec![0u8; h.table_len as usize];
+            let Ok(table_len) = usize::try_from(h.table_len) else { continue };
+            let mut t = vec![0u8; table_len];
             if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut t).is_err() {
                 continue;
             }
@@ -542,9 +556,11 @@ fn read_crcs(file: &File, entry: &Entry) -> Result<(Vec<u32>, u32), String> {
     if entry.stored_len > len || count.saturating_mul(4) > len || group_bytes > len {
         return Err(DAMAGED.to_string());
     }
-    let mut raw = vec![0u8; (count * 4) as usize];
+    let raw_len =
+        usize::try_from(count.checked_mul(4).ok_or_else(|| DAMAGED.to_string())?).map_err(|_| DAMAGED.to_string())?;
+    let mut raw = vec![0u8; raw_len];
     let _ = pread::read_at(file, &mut raw, entry.crc_table_offset());
-    let crcs = raw.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let crcs = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     Ok((crcs, crc32fast::hash(&raw)))
 }
 
@@ -556,12 +572,22 @@ fn rs_of(entry: &Entry) -> Result<ReedSolomon, String> {
 /// The stored bytes of group `g`, repaired, and how many data shards that took.
 /// The data shards come in one read; the parity shards are read only when one
 /// of them fails its CRC.
-fn load_group(file: &File, entry: &Entry, rs: &ReedSolomon, crcs: &[u32], g: u64) -> std::io::Result<(Vec<u8>, u64)> {
+struct GroupRepair<'a> {
+    entry: &'a Entry,
+    rs: &'a ReedSolomon,
+    crcs: &'a [u32],
+}
+
+fn load_group(file: &File, repair: &GroupRepair<'_>, g: u64) -> io::Result<(Vec<u8>, u64)> {
+    let GroupRepair { entry, rs, crcs } = repair;
     let l = entry.layout;
     let size = l.shard_size as usize;
     let (k, m) = (l.data_shards as usize, l.parity_shards as usize);
     let base = entry.offset + g * (k + m) as u64 * size as u64;
-    let first = g as usize * (k + m);
+    let first = usize::try_from(g)
+        .ok()
+        .and_then(|group| group.checked_mul(k + m))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, DAMAGED))?;
     let good = |i: usize, shard: &[u8]| {
         shard.len() == size && crcs.get(first + i).is_some_and(|c| *c == crc32fast::hash(shard))
     };
@@ -579,11 +605,16 @@ fn load_group(file: &File, entry: &Entry, rs: &ReedSolomon, crcs: &[u32], g: u64
             .map(|i| (!bad[i]).then(|| data[i * size..(i + 1) * size].to_vec()))
             .chain((0..m).map(|i| parity.get(i * size..(i + 1) * size).filter(|s| good(k + i, s)).map(<[u8]>::to_vec)))
             .collect();
-        rs.reconstruct_data(&mut shards).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, DAMAGED))?;
-        data = shards.into_iter().take(k).flat_map(|s| s.expect("reconstructed")).collect();
+        rs.reconstruct_data(&mut shards).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, DAMAGED))?;
+        let repaired_data = shards
+            .into_iter()
+            .take(k)
+            .map(|shard| shard.ok_or_else(|| Error::new(ErrorKind::InvalidData, DAMAGED)))
+            .collect::<io::Result<Vec<_>>>()?;
+        data = repaired_data.into_iter().flatten().collect();
     }
     let keep = (entry.stored_len - (g * (k * size) as u64)).min(data.len() as u64);
-    data.truncate(keep as usize);
+    data.truncate(usize::try_from(keep).map_err(|_| io::Error::new(ErrorKind::InvalidData, DAMAGED))?);
     Ok((data, repaired))
 }
 
@@ -620,8 +651,9 @@ impl<'a> SectionReader<'a> {
         })
     }
 
-    fn next_group(&mut self) -> std::io::Result<()> {
-        let (buf, repaired) = load_group(self.file, &self.entry, &self.rs, &self.crcs, self.group)?;
+    fn next_group(&mut self) -> io::Result<()> {
+        let repair = GroupRepair { entry: &self.entry, rs: &self.rs, crcs: &self.crcs };
+        let (buf, repaired) = load_group(self.file, &repair, self.group)?;
         self.remaining -= buf.len() as u64;
         self.buf = buf;
         self.repaired += repaired;
@@ -632,14 +664,14 @@ impl<'a> SectionReader<'a> {
 }
 
 impl Read for SectionReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.buf.len() {
             if self.remaining == 0 {
                 return Ok(0);
             }
             self.next_group()?;
             if self.buf.is_empty() {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, DAMAGED));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, DAMAGED));
             }
         }
         let n = out.len().min(self.buf.len() - self.pos);
@@ -668,8 +700,8 @@ fn check_raw_len(entry: &Entry) -> Result<(), String> {
 }
 
 fn check_document_len(entry: &Entry) -> Result<(), String> {
-    if entry.raw_len > crate::json_doc::MAX_DOC_TEXT {
-        return Err(crate::json_doc::too_big(crate::json_doc::MAX_DOC_TEXT));
+    if entry.raw_len > json_doc::MAX_DOC_TEXT {
+        return Err(json_doc::too_big(json_doc::MAX_DOC_TEXT));
     }
     Ok(())
 }
@@ -762,22 +794,15 @@ struct Job<'a> {
 }
 
 /// The index of the job that writes `dest`, queued unless one already does. None when `dest` holds the bytes already.
-fn queue_job<'a>(
-    jobs: &mut Vec<Job<'a>>,
-    queued: &mut HashMap<PathBuf, usize>,
-    e: &'a Entry,
-    dest: PathBuf,
-    role: Role,
-    rows: Vec<&'a segments::Row>,
-) -> Option<usize> {
-    if let Some(&i) = queued.get(&dest) {
+fn queue_job<'a>(jobs: &mut Vec<Job<'a>>, queued: &mut HashMap<PathBuf, usize>, job: Job<'a>) -> Option<usize> {
+    if let Some(&i) = queued.get(&job.dest) {
         return Some(i);
     }
-    if published(&dest, e.raw_len) {
+    if published(&job.dest, job.entry.raw_len) {
         return None;
     }
-    queued.insert(dest.clone(), jobs.len());
-    jobs.push(Job { entry: e, dest, role, rows });
+    queued.insert(job.dest.clone(), jobs.len());
+    jobs.push(job);
     Some(jobs.len() - 1)
 }
 
@@ -804,13 +829,17 @@ pub fn read_file_with(
 
     let mut jobs: Vec<Job> = Vec::new();
     let mut queued = HashMap::new();
-    std::fs::create_dir_all(blob_dir).map_err(io)?;
+    fs::create_dir_all(blob_dir).map_err(io)?;
     for e in entries.iter().filter(|e| e.kind == KIND_GEOMETRY) {
         let hash = hex(&e.raw_hash);
         if e.name != hash {
             return Err(DAMAGED.to_string());
         }
-        queue_job(&mut jobs, &mut queued, e, blob_dir.join(format!("{hash}.bbrep")), Role::Geometry, rows_of(e));
+        queue_job(
+            &mut jobs,
+            &mut queued,
+            Job { entry: e, dest: blob_dir.join(format!("{hash}.bbrep")), role: Role::Geometry, rows: rows_of(e) },
+        );
     }
     let mut budget = jobs
         .iter()
@@ -819,12 +848,16 @@ pub fn read_file_with(
         .ok_or_else(too_big)?;
     let mut carried: Vec<(Carried, Option<usize>)> = Vec::new();
     if let Some(dir) = carry_dir {
-        std::fs::create_dir_all(dir).map_err(io)?;
+        fs::create_dir_all(dir).map_err(io)?;
         for e in entries.iter().filter(|e| carries(e)) {
             let hash = hex(&e.raw_hash);
             let before = jobs.len();
             let dest = dir.join(format!("{hash}.bin"));
-            let job = queue_job(&mut jobs, &mut queued, e, dest.clone(), Role::Carried, rows_of(e));
+            let job = queue_job(
+                &mut jobs,
+                &mut queued,
+                Job { entry: e, dest: dest.clone(), role: Role::Carried, rows: rows_of(e) },
+            );
             if jobs.len() > before {
                 // A section this version does not read is dropped once the budget runs out, the open goes on.
                 let Some(left) = budget.checked_sub(e.raw_len) else {
@@ -849,7 +882,8 @@ pub fn read_file_with(
         if failed.load(Ordering::Relaxed) {
             return None;
         }
-        let r = extract(&f, j.entry, &j.dest, rows, threads);
+        let extraction = Extraction { file: &f, entry: j.entry, rows, threads };
+        let r = extract(&extraction, &j.dest);
         if r.is_err() && matches!(j.role, Role::Geometry) {
             failed.store(true, Ordering::Relaxed);
         }
@@ -899,7 +933,7 @@ fn segment_rows(f: &File, entries: &[Entry], report: &mut RepairReport) -> Vec<s
 
 /// A blob already in a store is trusted by its name only when it is whole.
 fn published(dest: &Path, raw_len: u64) -> bool {
-    std::fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() == raw_len)
+    fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() == raw_len)
 }
 
 static TMP_SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -909,14 +943,14 @@ const STALE_TMP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove the temporary files `extract` names that a crashed open left behind.
 fn sweep_stale_tmp(dir: &Path) {
-    let Ok(list) = std::fs::read_dir(dir) else { return };
+    let Ok(list) = fs::read_dir(dir) else { return };
     for f in list.flatten() {
         if !f.file_name().to_str().is_some_and(is_extract_tmp) {
             continue;
         }
         let stale = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_TMP));
         if stale {
-            let _ = std::fs::remove_file(f.path());
+            let _ = fs::remove_file(f.path());
         }
     }
 }
@@ -930,30 +964,32 @@ fn is_extract_tmp(name: &str) -> bool {
         && matches!(parts.next(), Some("bbrep" | "bin"))
 }
 
+struct Extraction<'a> {
+    file: &'a File,
+    entry: &'a Entry,
+    rows: &'a [&'a segments::Row],
+    threads: usize,
+}
+
 /// Decode one section into `dest` through its own temporary name, so two opens never write into each other. Every
 /// thread reads through the open's one handle, so a save renaming a new file over the path cannot mix into this read.
-fn extract(
-    file: &File,
-    e: &Entry,
-    dest: &Path,
-    rows: &[&segments::Row],
-    threads: usize,
-) -> Result<RepairReport, String> {
+fn extract(extraction: &Extraction<'_>, dest: &Path) -> Result<RepairReport, String> {
+    let e = extraction.entry;
     check_raw_len(e)?;
     let mut tmp = dest.as_os_str().to_os_string();
-    tmp.push(format!(".{}.{}.tmp", std::process::id(), TMP_SERIAL.fetch_add(1, Ordering::Relaxed)));
+    tmp.push(format!(".{}.{}.tmp", process::id(), TMP_SERIAL.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
-    let report = match extract_to(file, e, &tmp, rows, threads) {
+    let report = match extract_to(extraction, &tmp) {
         Ok(r) => r,
         Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = fs::remove_file(&tmp);
             return Err(err);
         }
     };
-    match std::fs::rename(&tmp, dest) {
+    match fs::rename(&tmp, dest) {
         Ok(()) => Ok(report),
         Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = fs::remove_file(&tmp);
             // Another open published the same verified bytes first and holds them open.
             if published(dest, e.raw_len) {
                 Ok(report)
@@ -964,22 +1000,16 @@ fn extract(
     }
 }
 
-fn extract_to(
-    file: &File,
-    e: &Entry,
-    tmp: &Path,
-    rows: &[&segments::Row],
-    threads: usize,
-) -> Result<RepairReport, String> {
+fn extract_to(extraction: &Extraction<'_>, tmp: &Path) -> Result<RepairReport, String> {
+    let Extraction { file, entry: e, rows, threads } = extraction;
     let (crcs, table_crc) = read_crcs(file, e)?;
     let finish = |out: BufWriter<File>| -> Result<(), String> {
         out.into_inner().map_err(|e| e.to_string())?.sync_all().map_err(io)
     };
-    if let Some(row) =
-        rows.iter().find(|r| segments::matches(r, e.kind, e.codec, &e.raw_hash, e.stored_len, e.raw_len, table_crc))
-    {
+    if let Some(row) = rows.iter().find(|row| segments::matches(row, e, table_crc)) {
         let mut out = BufWriter::new(File::create(tmp).map_err(io)?);
-        if let Some(report) = read_segmented(file, e, row, &crcs, threads, &mut out)? {
+        let segmented = SegmentedRead { file, entry: e, row, crcs: &crcs, threads: *threads };
+        if let Some(report) = read_segmented(&segmented, &mut out)? {
             finish(out)?;
             #[cfg(test)]
             test_hooks::note_fast_section();
@@ -996,41 +1026,47 @@ fn extract_to(
 /// Decode a section by its index row: groups are read and repaired a window at a time on all threads, the segments
 /// ending in the window inflate on all threads, then are hashed and written in order. None when a segment or the whole
 /// does not match the row, so the caller reads one stream instead; damage beyond the parity is an error either way.
-fn read_segmented<W: Write>(
-    file: &File,
-    e: &Entry,
-    row: &segments::Row,
-    crcs: &[u32],
+struct SegmentedRead<'a> {
+    file: &'a File,
+    entry: &'a Entry,
+    row: &'a segments::Row,
+    crcs: &'a [u32],
     threads: usize,
-    out: &mut W,
-) -> Result<Option<RepairReport>, String> {
-    let rs = rs_of(e)?;
-    let groups = e.groups();
-    let window = 2 * threads.max(1) as u64;
+}
+
+fn read_segmented<W: Write>(read: &SegmentedRead<'_>, out: &mut W) -> Result<Option<RepairReport>, String> {
+    let SegmentedRead { file, entry, row, crcs, threads } = read;
+    let rs = rs_of(entry)?;
+    let groups = entry.groups();
+    let window = 2 * (*threads).max(1) as u64;
     let mut report = RepairReport::default();
     let mut hasher = Blake2b128::new();
     let mut pending: Vec<u8> = Vec::new();
-    let (mut seg, mut g) = (0usize, 0u64);
-    while g < groups {
-        let n = window.min(groups - g);
-        let loaded = par::map_indexed(n as usize, threads, |i| load_group(file, e, &rs, crcs, g + i as u64));
-        for l in loaded {
-            let (bytes, repaired) = l.map_err(|_| DAMAGED.to_string())?;
+    let (mut segment_index, mut group_index) = (0usize, 0u64);
+    while group_index < groups {
+        let groups_to_load = window.min(groups - group_index);
+        let load_count = usize::try_from(groups_to_load).map_err(|_| DAMAGED.to_string())?;
+        let repair = GroupRepair { entry, rs: &rs, crcs };
+        let loaded = par::map_indexed(load_count, *threads, |index| {
+            load_group(file, &repair, group_index + u64::try_from(index).unwrap_or(u64::MAX))
+        });
+        for loaded_group in loaded {
+            let (bytes, repaired) = loaded_group.map_err(|_| DAMAGED.to_string())?;
             report.repaired_shards += repaired;
             pending.extend_from_slice(&bytes);
         }
-        g += n;
+        group_index += groups_to_load;
         let mut spans = Vec::new();
         let mut end = 0usize;
-        while let Some(s) = row.segments.get(seg).filter(|s| end + s.stored as usize <= pending.len()) {
-            spans.push((end, end + s.stored as usize, s.raw as usize));
-            end += s.stored as usize;
-            seg += 1;
+        while let Some(segment) = row.segments.get(segment_index).filter(|s| end + s.stored as usize <= pending.len()) {
+            spans.push((end, end + segment.stored as usize, segment.raw as usize));
+            end += segment.stored as usize;
+            segment_index += 1;
         }
-        for batch in inflate_batches(&spans, threads) {
+        for batch in inflate_batches(&spans, *threads) {
             #[cfg(test)]
             test_hooks::note_batch(batch.iter().map(|s| s.2 as u64).sum());
-            let decoded = par::map_indexed(batch.len(), threads, |i| {
+            let decoded = par::map_indexed(batch.len(), *threads, |i| {
                 let (a, b, raw) = batch[i];
                 segments::inflate(&pending[a..b], raw)
             });
@@ -1042,7 +1078,8 @@ fn read_segmented<W: Write>(
         }
         pending.drain(..end);
     }
-    let whole = seg == row.segments.len() && pending.is_empty() && hasher.finalize().as_slice() == e.raw_hash;
+    let whole =
+        segment_index == row.segments.len() && pending.is_empty() && hasher.finalize().as_slice() == entry.raw_hash;
     Ok(whole.then_some(report))
 }
 
@@ -1114,19 +1151,25 @@ pub fn verify(path: &Path) -> Result<RepairReport, String> {
     let mut report = RepairReport::default();
     let entries = read_index(&mut f, &mut report)?;
     for e in entries.iter().filter(|e| e.kind <= KIND_SEGMENTS || carries(e)) {
-        read_section(&f, e, &mut std::io::sink(), &mut report)?;
+        read_section(&f, e, &mut io::sink(), &mut report)?;
     }
     Ok(report)
+}
+
+/// File-backed sections that accompany the document and its geometry.
+pub struct SectionFiles<'a> {
+    pub blobs: &'a BTreeMap<String, PathBuf>,
+    pub meshes: &'a BTreeMap<String, PathBuf>,
+    pub carried: &'a [(Carried, PathBuf)],
 }
 
 /// Sections for a document and the geometry it references.
 pub fn document_sections<'a>(
     info_cbor: &'a [u8],
     document_cbor: &'a [u8],
-    blobs: &'a BTreeMap<String, PathBuf>,
-    meshes: &'a BTreeMap<String, PathBuf>,
-    carried: &'a [(Carried, PathBuf)],
+    files: &SectionFiles<'a>,
 ) -> Vec<SectionSpec<'a>> {
+    let SectionFiles { blobs, meshes, carried } = *files;
     let mut out = vec![
         SectionSpec { kind: KIND_INFO, name: "info".into(), source: Source::Bytes(info_cbor), layout: SMALL_LAYOUT },
         SectionSpec {
@@ -1156,32 +1199,39 @@ pub fn document_sections<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let mut b = [0u8; 8];
         getrandom::getrandom(&mut b).unwrap();
-        let d = std::env::temp_dir().join(format!("fundacad_fnda_{tag}_{}", hex(&b)));
-        std::fs::create_dir_all(&d).unwrap();
+        let d = env::temp_dir().join(format!("fundacad_fnda_{tag}_{}", hex(&b)));
+        fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn sample(dir: &Path) -> (PathBuf, String, Vec<u8>) {
         let doc = r#"{"version":9,"parameters":{"w":12.5},"features":[{"id":"f1","type":"box","length":10,"width":20,"height":5,"name":"Base"}]}"#;
-        let geometry: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let geometry: Vec<u8> = (0..300_000u32)
+            .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 13) & u32::from(u8::MAX)).unwrap_or_default())
+            .collect();
         let hash = {
             let mut h = Blake2b128::new();
             h.update(&geometry);
             hex(&h.finalize())
         };
         let blob = dir.join("blob.bin");
-        std::fs::write(&blob, &geometry).unwrap();
+        fs::write(&blob, &geometry).unwrap();
         let blobs = BTreeMap::from([(hash, blob)]);
         let meshes = BTreeMap::new();
         let info = json_to_cbor(r#"{"app":"test"}"#).unwrap();
         let cbor = json_to_cbor(doc).unwrap();
         let path = dir.join("part.funda");
         let mut file = File::create(&path).unwrap();
-        write(&mut file, &document_sections(&info, &cbor, &blobs, &meshes, &[])).unwrap();
+        write(
+            &mut file,
+            &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &meshes, carried: &[] }),
+        )
+        .unwrap();
         (path, doc.to_string(), geometry)
     }
 
@@ -1196,7 +1246,7 @@ mod tests {
         let entries = read_index(&mut File::open(&path).unwrap(), &mut RepairReport::default()).unwrap();
         let geom = entries.iter().find(|e| e.kind == KIND_GEOMETRY).unwrap();
         assert_eq!(geom.layout.parity_shards, LARGE_LAYOUT.parity_shards);
-        assert!(std::fs::metadata(&path).unwrap().len() < geometry.len() as u64 * 2);
+        assert!(fs::metadata(&path).unwrap().len() < geometry.len() as u64 * 2);
         assert_eq!(fit_layout(LARGE_LAYOUT, 1 << 30), LARGE_LAYOUT);
         assert_eq!(fit_layout(SMALL_LAYOUT, 0), Layout { shard_size: MIN_SHARD, data_shards: 1, parity_shards: 4 });
     }
@@ -1206,7 +1256,7 @@ mod tests {
         let info = json_to_cbor("{}").unwrap();
         let cbor = json_to_cbor(r#"{"version":11,"features":[]}"#).unwrap();
         let (b, m) = (BTreeMap::new(), BTreeMap::new());
-        let mut sections = document_sections(&info, &cbor, &b, &m, &[]);
+        let mut sections = document_sections(&info, &cbor, &SectionFiles { blobs: &b, meshes: &m, carried: &[] });
         sections.push(SectionSpec {
             kind: 9,
             name: "futureIndex".into(),
@@ -1223,21 +1273,24 @@ mod tests {
     }
 
     fn set_codec(path: &Path, kind: u8, codec: u8) {
-        let mut bytes = std::fs::read(path).unwrap();
-        let table_a = parse_header(&bytes[0..HEADER_LEN as usize], MAGIC).unwrap().table_a;
+        let mut bytes = fs::read(path).unwrap();
+        let table_a = parse_header(&bytes[0..64], MAGIC).unwrap().table_a;
         let mut entries = index_of(path);
         for e in entries.iter_mut().filter(|e| e.kind == kind) {
             e.codec = codec;
         }
-        bytes.truncate(table_a as usize);
-        let table = encode_table(&entries);
+        bytes.truncate(usize_from_u64(table_a));
+        let table_result = encode_table(&entries);
+        assert!(table_result.is_ok(), "test table must fit the file format: {table_result:?}");
+        let table = table_result.unwrap_or_default();
         let crc = crc32fast::hash(&table);
         let table_b = table_a + table.len() as u64;
         bytes.extend_from_slice(&table);
         bytes.extend_from_slice(&table);
-        bytes.extend_from_slice(&encode_header(TAIL_MAGIC, table_a, table_b, table.len() as u64, crc));
-        bytes[0..HEADER_LEN as usize].copy_from_slice(&encode_header(MAGIC, table_a, table_b, table.len() as u64, crc));
-        std::fs::write(path, bytes).unwrap();
+        let header = Header { table_a, table_b, table_len: table.len() as u64, table_crc: crc };
+        bytes.extend_from_slice(&encode_header(TAIL_MAGIC, header));
+        bytes[0..64].copy_from_slice(&encode_header(MAGIC, header));
+        fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -1249,11 +1302,15 @@ mod tests {
         let opened = read_file(&path, &dir.join("blobs"), Some(&carry)).unwrap();
         assert!(same_json(&opened.document_json, r#"{"version":11,"features":[]}"#));
         assert!(opened.carried.is_empty());
-        assert_eq!(std::fs::read_dir(&carry).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&carry).unwrap().count(), 0);
         assert!(verify(&path).is_ok());
     }
 
     const SEG: usize = 64 << 10;
+
+    fn usize_from_u64(value: u64) -> usize {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    }
 
     fn opts(threads: usize) -> WriteOptions {
         WriteOptions { segment_raw: SEG, threads }
@@ -1283,14 +1340,14 @@ mod tests {
             hex(&h.finalize())
         };
         let blob = dir.join(format!("{name}.bin"));
-        std::fs::write(&blob, geometry).unwrap();
+        fs::write(&blob, geometry).unwrap();
         let blobs = BTreeMap::from([(hash.clone(), blob)]);
         let info = json_to_cbor("{}").unwrap();
         let cbor = json_to_cbor(r#"{"features":[]}"#).unwrap();
         let path = dir.join(format!("{name}.fundab"));
         write_with(
             &mut File::create(&path).unwrap(),
-            &document_sections(&info, &cbor, &blobs, &BTreeMap::new(), &[]),
+            &document_sections(&info, &cbor, &SectionFiles { blobs: &blobs, meshes: &BTreeMap::new(), carried: &[] }),
             o,
         )
         .unwrap();
@@ -1305,9 +1362,10 @@ mod tests {
     }
 
     fn crc_table_crc(path: &Path, e: &Entry) -> u32 {
-        let bytes = std::fs::read(path).unwrap();
-        let at = e.crc_table_offset() as usize;
-        crc32fast::hash(&bytes[at..at + (e.groups() * e.shards_per_group() * 4) as usize])
+        let bytes = fs::read(path).unwrap();
+        let at = usize_from_u64(e.crc_table_offset());
+        let len = usize_from_u64(e.groups() * e.shards_per_group() * 4);
+        crc32fast::hash(&bytes[at..at + len])
     }
 
     fn index_rows(path: &Path) -> Vec<segments::Row> {
@@ -1328,15 +1386,7 @@ mod tests {
         let rows = index_rows(&path);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
-        assert!(segments::matches(
-            row,
-            geom.kind,
-            geom.codec,
-            &geom.raw_hash,
-            geom.stored_len,
-            geom.raw_len,
-            crc_table_crc(&path, &geom)
-        ));
+        assert!(segments::matches(row, &geom, crc_table_crc(&path, &geom)));
         assert_eq!(row.segments.len(), (3 << 20) / SEG);
         let (mut s_at, mut r_at) = (0usize, 0usize);
         for s in &row.segments {

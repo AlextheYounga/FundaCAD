@@ -1,25 +1,28 @@
 use fundacad_format::container::*;
+use fundacad_format::fnda as fundacad_format_fnda;
 use std::collections::BTreeMap;
+use std::env;
+use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("fundacad_container_{tag}_{}", random_hex()));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = env::temp_dir().join(format!("fundacad_container_{tag}_{}", random_hex()));
+    assert!(fs::create_dir_all(&d).is_ok(), "create test directory");
     d
 }
 
 fn random_hex() -> String {
     let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).unwrap();
+    assert!(getrandom::getrandom(&mut b).is_ok(), "obtain test randomness");
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn blob(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, data).unwrap();
+    assert!(fs::write(&p, data).is_ok(), "write test fixture");
     p
 }
 
@@ -38,7 +41,9 @@ fn roundtrip_preserves_bytes_exactly() {
     let dir = tmpdir("rt");
     // One incompressible blob and one that deflates ~1000x, so both sides of
     // the compression path are covered.
-    let a: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let a: Vec<u8> = (0..200_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 24) & u32::from(u8::MAX)).unwrap_or_default())
+        .collect();
     let b = vec![0u8; 500_000];
     let (ha, hb) = (hash_bytes(&a), hash_bytes(&b));
 
@@ -50,7 +55,11 @@ fn roundtrip_preserves_bytes_exactly() {
 
     let doc = format!(r#"{{"version":5,"features":[{{"type":"import","geom":"{ha}"}}]}}"#);
     let dest = dir.join("part.funda");
-    write_zip_container(&dest, &doc, &blobs, &meshes, "test").unwrap();
+    write_zip_container(
+        &dest,
+        &WriteRequest { document_json: &doc, blob_paths: &blobs, mesh_paths: &meshes, carried: &[], app: "test" },
+    )
+    .unwrap();
 
     assert!(looks_like_container(&dest), "written file is a zip");
 
@@ -71,10 +80,10 @@ fn roundtrip_preserves_bytes_exactly() {
 
     assert_eq!(got_doc, doc, "document survives byte-for-byte");
     assert_eq!(manifest.container, CONTAINER_VERSION);
-    assert_eq!(std::fs::read(out.join(format!("{ha}.bbrep"))).unwrap(), a);
-    assert_eq!(std::fs::read(out.join(format!("{hb}.bbrep"))).unwrap(), b);
+    assert_eq!(fs::read(out.join(format!("{ha}.bbrep"))).unwrap(), a);
+    assert_eq!(fs::read(out.join(format!("{hb}.bbrep"))).unwrap(), b);
     let mut beside: Vec<_> =
-        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     beside.sort();
     assert_eq!(beside, ["a.bin", "b.bin", "blobs", "m.bin", "part.funda"], "an open writes only the blob store");
 
@@ -85,11 +94,11 @@ fn roundtrip_preserves_bytes_exactly() {
     // Re-reading is idempotent, not a duplicate-write, and leaves no litter.
     read_container(&dest, &out).unwrap();
     let names: Vec<_> =
-        std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert_eq!(names.len(), 2, "re-read did not duplicate: {names:?}");
     assert!(!names.iter().any(|n| n.contains(".tmp-")), "temp files left: {names:?}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The case that must never pass silently: a valid zip and manifest with wrong bytes, which nothing else in the
@@ -102,7 +111,17 @@ fn tampered_geometry_is_refused_and_nothing_is_published() {
     let mut blobs = BTreeMap::new();
     blobs.insert(h.clone(), blob(&dir, "d.bin", &data));
     let good = dir.join("ok.funda");
-    write_zip_container(&good, r#"{"version":5}"#, &blobs, &BTreeMap::new(), "t").unwrap();
+    write_zip_container(
+        &good,
+        &WriteRequest {
+            document_json: r#"{"version":5}"#,
+            blob_paths: &blobs,
+            mesh_paths: &BTreeMap::new(),
+            carried: &[],
+            app: "t",
+        },
+    )
+    .unwrap();
 
     let tampered = dir.join("bad.funda");
     {
@@ -127,7 +146,7 @@ fn tampered_geometry_is_refused_and_nothing_is_published() {
     let err = read_container(&tampered, &out).unwrap_err();
     assert!(err.contains("does not match"), "unexpected message: {err}");
     assert!(!out.join(format!("{h}.bbrep")).exists(), "a mismatching blob must never be published");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -137,34 +156,54 @@ fn truncated_file_is_refused_not_crashed_on() {
     let mut blobs = BTreeMap::new();
     blobs.insert(hash_bytes(&data), blob(&dir, "d.bin", &data));
     let good = dir.join("ok.funda");
-    write_zip_container(&good, r#"{"version":5}"#, &blobs, &BTreeMap::new(), "t").unwrap();
+    write_zip_container(
+        &good,
+        &WriteRequest {
+            document_json: r#"{"version":5}"#,
+            blob_paths: &blobs,
+            mesh_paths: &BTreeMap::new(),
+            carried: &[],
+            app: "t",
+        },
+    )
+    .unwrap();
 
-    let whole = std::fs::read(&good).unwrap();
+    let whole = fs::read(&good).unwrap();
     let trunc = dir.join("trunc.funda");
-    std::fs::write(&trunc, &whole[..whole.len() / 2]).unwrap();
+    assert!(fs::write(&trunc, &whole[..whole.len() / 2]).is_ok(), "write test fixture");
 
     assert!(read_container(&trunc, &dir.join("blobs")).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_failed_write_leaves_the_previous_file_intact() {
     let dir = tmpdir("atomic");
     let dest = dir.join("part.funda");
-    std::fs::write(&dest, b"PREVIOUS GOOD FILE").unwrap();
+    assert!(fs::write(&dest, b"PREVIOUS GOOD FILE").is_ok(), "write test fixture");
 
     let mut blobs = BTreeMap::new();
     blobs.insert("deadbeef".to_string(), PathBuf::from("/nonexistent/x"));
-    assert!(write_zip_container(&dest, r#"{"version":5}"#, &blobs, &BTreeMap::new(), "t").is_err());
+    assert!(write_zip_container(
+        &dest,
+        &WriteRequest {
+            document_json: r#"{"version":5}"#,
+            blob_paths: &blobs,
+            mesh_paths: &BTreeMap::new(),
+            carried: &[],
+            app: "t"
+        }
+    )
+    .is_err());
 
-    assert_eq!(std::fs::read(&dest).unwrap(), b"PREVIOUS GOOD FILE");
-    let litter: Vec<_> = std::fs::read_dir(&dir)
+    assert_eq!(fs::read(&dest).unwrap(), b"PREVIOUS GOOD FILE");
+    let litter: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .filter(|n| n.contains(".tmp-"))
         .collect();
     assert!(litter.is_empty(), "temp files left behind: {litter:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -180,7 +219,7 @@ fn a_newer_container_version_says_so_plainly() {
     }
     let err = read_manifest(&p).unwrap_err();
     assert!(err.contains("Update FundaCAD"), "unexpected message: {err}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 fn pretty_doc(hash: &str) -> String {
@@ -190,55 +229,64 @@ fn pretty_doc(hash: &str) -> String {
 #[test]
 fn extension_picks_the_format() {
     let dir = tmpdir("ext");
-    let data: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2654435761) >> 20) as u8).collect();
+    let data: Vec<u8> = (0..70_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 20) & u32::from(u8::MAX)).unwrap_or_default())
+        .collect();
     let h = hash_bytes(&data);
     let blobs = BTreeMap::from([(h.clone(), blob(&dir, "g.bin", &data))]);
     let doc = pretty_doc(&h);
 
     let json = dir.join("part.funda");
     let bin = dir.join("part.FundaB");
-    write_document(&json, &doc, &blobs, &BTreeMap::new(), &[], "t").unwrap();
-    write_document(&bin, &doc, &blobs, &BTreeMap::new(), &[], "t").unwrap();
+    let meshes = BTreeMap::new();
+    let request = WriteRequest { document_json: &doc, blob_paths: &blobs, mesh_paths: &meshes, carried: &[], app: "t" };
+    write_document(&json, &request).unwrap();
+    write_document(&bin, &request).unwrap();
 
     assert!(!looks_like_container(&json));
-    assert!(fundacad_format::fnda::looks_like_fnda(&bin));
-    let text = std::fs::read_to_string(&json).unwrap();
+    assert!(fundacad_format_fnda::looks_like_fnda(&bin));
+    let text = fs::read_to_string(&json).unwrap();
     assert!(text.starts_with(&doc[..doc.len() - 2]), "the frontend's text is kept as written");
     assert!(text.find("\"features\"").unwrap() < text.find("\"geometry\"").unwrap());
-    assert!(std::fs::metadata(&bin).unwrap().len() < std::fs::metadata(&json).unwrap().len());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fs::metadata(&bin).unwrap().len() < fs::metadata(&json).unwrap().len());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_legacy_plain_json_document_is_not_mistaken_for_a_container() {
     let dir = tmpdir("legacy");
     let p = dir.join("legacy.funda");
-    std::fs::write(&p, br#"{"version": 4, "features": []}"#).unwrap();
+    assert!(fs::write(&p, br#"{"version": 4, "features": []}"#).is_ok(), "write test fixture");
     assert!(!looks_like_container(&p));
     assert!(read_manifest(&p).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_document_held_as_bytes_publishes_its_geometry_like_one_opened_by_path() {
     let dir = tmpdir("bytes");
-    let data: Vec<u8> = (0..50_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let data: Vec<u8> = (0..50_000u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2654435761) >> 24) & u32::from(u8::MAX)).unwrap_or_default())
+        .collect();
     let h = hash_bytes(&data);
     let blobs = BTreeMap::from([(h.clone(), blob(&dir, "g.bin", &data))]);
     let doc = format!(r#"{{"version":9,"features":[{{"id":"im","type":"import","geom":"{h}"}}]}}"#);
+    let meshes = BTreeMap::new();
 
     for (name, binary) in [("part.funda", false), ("part.fundab", true)] {
         let dest = dir.join(name);
-        write_document(&dest, &doc, &blobs, &BTreeMap::new(), &[], "test").unwrap();
+        let request =
+            WriteRequest { document_json: &doc, blob_paths: &blobs, mesh_paths: &meshes, carried: &[], app: "test" };
+        write_document(&dest, &request).unwrap();
         let store = dir.join(format!("store-{name}"));
-        let opened = open_document_bytes(&std::fs::read(&dest).unwrap(), &store, None).unwrap();
+        let opened = open_document_bytes(&fs::read(&dest).unwrap(), &store, None).unwrap();
         let got: serde_json::Value = serde_json::from_str(&opened.document).unwrap();
         let want: serde_json::Value = serde_json::from_str(&doc).unwrap();
         assert_eq!(got, want, "{name}: the document without its geometry map");
         assert_eq!(opened.was_container, binary, "{name}");
-        assert_eq!(std::fs::read(store.join(format!("{h}.bbrep"))).unwrap(), data, "{name}: geometry published");
+        assert_eq!(fs::read(store.join(format!("{h}.bbrep"))).unwrap(), data, "{name}: geometry published");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -246,18 +294,22 @@ fn a_section_this_version_does_not_read_survives_a_save_as_fundab_only() {
     let dir = tmpdir("carried");
     let payload: Vec<u8> = (0..3000u32).map(|i| (i % 253) as u8).collect();
     let doc = r#"{"version":11,"features":[]}"#;
-    let info = fundacad_format::fnda::json_to_cbor("{}").unwrap();
-    let cbor = fundacad_format::fnda::json_to_cbor(doc).unwrap();
+    let info = fundacad_format_fnda::json_to_cbor("{}").unwrap();
+    let cbor = fundacad_format_fnda::json_to_cbor(doc).unwrap();
     let (b, m) = (BTreeMap::new(), BTreeMap::new());
-    let mut sections = fundacad_format::fnda::document_sections(&info, &cbor, &b, &m, &[]);
-    sections.push(fundacad_format::fnda::SectionSpec {
+    let mut sections = fundacad_format_fnda::document_sections(
+        &info,
+        &cbor,
+        &fundacad_format_fnda::SectionFiles { blobs: &b, meshes: &m, carried: &[] },
+    );
+    sections.push(fundacad_format_fnda::SectionSpec {
         kind: 9,
         name: "futureIndex".into(),
-        source: fundacad_format::fnda::Source::Bytes(&payload),
-        layout: fundacad_format::fnda::SMALL_LAYOUT,
+        source: fundacad_format_fnda::Source::Bytes(&payload),
+        layout: fundacad_format_fnda::SMALL_LAYOUT,
     });
     let src = dir.join("future.fundab");
-    fundacad_format::fnda::write(&mut File::create(&src).unwrap(), &sections).unwrap();
+    fundacad_format_fnda::write(&mut File::create(&src).unwrap(), &sections).unwrap();
 
     let carry = dir.join("sections");
     let opened = open_document_full(&src, &dir.join("blobs"), Some(&carry)).unwrap();
@@ -266,13 +318,15 @@ fn a_section_this_version_does_not_read_survives_a_save_as_fundab_only() {
 
     let bin = dir.join("again.fundab");
     let json = dir.join("again.funda");
-    write_document(&bin, &opened.document, &b, &m, &carried, "t").unwrap();
-    write_document(&json, &opened.document, &b, &m, &carried, "t").unwrap();
+    let request =
+        WriteRequest { document_json: &opened.document, blob_paths: &b, mesh_paths: &m, carried: &carried, app: "t" };
+    write_document(&bin, &request).unwrap();
+    write_document(&json, &request).unwrap();
     let again = open_document_full(&bin, &dir.join("blobs"), Some(&dir.join("sections2"))).unwrap();
     assert_eq!(again.carried, opened.carried);
-    assert_eq!(std::fs::read(dir.join("sections2").join(format!("{}.bin", again.carried[0].hash))).unwrap(), payload);
+    assert_eq!(fs::read(dir.join("sections2").join(format!("{}.bin", again.carried[0].hash))).unwrap(), payload);
     assert!(open_document_full(&json, &dir.join("blobs"), Some(&carry)).unwrap().carried.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A manifest hash becomes a file name in the blob store, so a row whose hash is not a digest refuses the open.
@@ -304,15 +358,15 @@ fn a_manifest_hash_that_is_not_a_digest_refuses_the_open() {
     let store = dir.join("blobs");
     let err = read_container(&src, &store).unwrap_err();
     assert!(err.contains("damaged"), "{err}");
-    assert_eq!(std::fs::read(&outside).unwrap(), b"kept as it was");
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
+    assert_eq!(fs::read(&outside).unwrap(), b"kept as it was");
+    let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n != "blobs")
         .collect();
     names.sort();
     assert_eq!(names, ["legacy.funda", "outside.bbrep"], "nothing new beside the store");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -345,7 +399,7 @@ fn manifest_rows_that_give_one_entry_two_hashes_are_refused_before_anything_is_w
     let err = read_container(&src, &store).unwrap_err();
     assert!(err.contains("damaged"), "{err}");
     assert!(!store.join(format!("{real}.bbrep")).exists(), "no geometry is published from a refused open");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

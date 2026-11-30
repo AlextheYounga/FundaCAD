@@ -3,18 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process;
 
-use fundacad_format::container::{hash_bytes, open_document_checked, write_document};
+use fundacad_format::container::{hash_bytes, open_document_checked, write_document, WriteRequest};
 use fundacad_format::fnda;
 use serde_json::Value;
+use std::env;
+use std::fs;
 
 fn versions() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/versions")
 }
 
 fn scratch(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("fundacad_versions_{tag}_{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
+    let d = env::temp_dir().join(format!("fundacad_versions_{tag}_{}", process::id()));
+    assert!(fs::create_dir_all(&d).is_ok(), "create test directory");
     d
 }
 
@@ -22,9 +25,18 @@ fn scratch(tag: &str) -> PathBuf {
 #[test]
 #[ignore]
 fn write_the_v10_binary_fixture() {
-    let text = std::fs::read_to_string(versions().join("v10.funda")).unwrap();
-    write_document(&versions().join("v10.fundab"), &text, &BTreeMap::new(), &BTreeMap::new(), &[], "FundaCAD fixture")
-        .unwrap();
+    let text = fs::read_to_string(versions().join("v10.funda")).unwrap();
+    write_document(
+        &versions().join("v10.fundab"),
+        &WriteRequest {
+            document_json: &text,
+            blob_paths: &BTreeMap::new(),
+            mesh_paths: &BTreeMap::new(),
+            carried: &[],
+            app: "FundaCAD fixture",
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -32,9 +44,9 @@ fn the_v10_binary_fixture_opens_as_its_json_twin() {
     let blobs = scratch("blobs");
     let (doc, report) = open_document_checked(&versions().join("v10.fundab"), &blobs).unwrap();
     assert!(report.repaired_shards == 0 && !report.used_backup_index);
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(versions().join("v10.funda")).unwrap()).unwrap();
+    let json: Value = serde_json::from_str(&fs::read_to_string(versions().join("v10.funda")).unwrap()).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&doc).unwrap(), json);
-    let _ = std::fs::remove_dir_all(blobs);
+    let _ = fs::remove_dir_all(blobs);
 }
 
 /// The geometry of segmented.fundab, cut by the fixture writer into 64 KiB segments.
@@ -75,7 +87,7 @@ fn write_the_segmented_fixture() {
         });
     }
     let o = fnda::WriteOptions { segment_raw: 64 << 10, threads: 1 };
-    fnda::write_with(&mut std::fs::File::create(versions().join("segmented.fundab")).unwrap(), &sections, &o).unwrap();
+    fnda::write_with(&mut fs::File::create(versions().join("segmented.fundab")).unwrap(), &sections, &o).unwrap();
 }
 
 #[test]
@@ -90,6 +102,6 @@ fn the_segmented_fixture_opens_with_its_geometry() {
         serde_json::from_str::<Value>(SEGMENTED_DOCUMENT).unwrap()
     );
     let geometry = segmented_geometry();
-    assert_eq!(std::fs::read(blobs.join(format!("{}.bbrep", hash_bytes(&geometry)))).unwrap(), geometry);
-    let _ = std::fs::remove_dir_all(blobs);
+    assert_eq!(fs::read(blobs.join(format!("{}.bbrep", hash_bytes(&geometry)))).unwrap(), geometry);
+    let _ = fs::remove_dir_all(blobs);
 }

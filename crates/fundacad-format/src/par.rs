@@ -2,15 +2,19 @@
 //! collected by index, so what a caller builds from them never depends on the
 //! thread count.
 
+use std::env;
+use std::mem;
+use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 /// `FUNDACAD_THREADS` when set, else the cores of this machine, at most 16.
 pub fn threads() -> usize {
-    std::env::var("FUNDACAD_THREADS")
+    env::var("FUNDACAD_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()))
         .clamp(1, 16)
 }
 
@@ -21,7 +25,7 @@ pub fn map_indexed<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + S
         return (0..n).map(f).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
+    let mut parts: Vec<Vec<(usize, T)>> = thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 s.spawn(|| {
@@ -36,13 +40,18 @@ pub fn map_indexed<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + S
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("a file worker panicked")).collect()
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|payload| panic::resume_unwind(payload)))
+            .collect()
     });
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    for (i, v) in parts.iter_mut().flat_map(std::mem::take) {
+    for (i, v) in parts.iter_mut().flat_map(mem::take) {
         out[i] = Some(v);
     }
-    out.into_iter().map(|v| v.expect("every index ran")).collect()
+    out.into_iter()
+        .map(|value| value.unwrap_or_else(|| panic::resume_unwind(Box::new("parallel worker omitted an index"))))
+        .collect()
 }
 
 #[cfg(test)]
