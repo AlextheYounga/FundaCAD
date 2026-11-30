@@ -80,8 +80,7 @@ impl FakeEngine {
                             continue;
                         };
                         let op = req.get("op").and_then(Value::as_str).unwrap_or_default().to_string();
-                        let saw =
-                            req.get("path").and_then(Value::as_str).map(|p| std::fs::read(p).ok()).unwrap_or(None);
+                        let saw = req.get("path").and_then(Value::as_str).and_then(|p| std::fs::read(p).ok());
                         calls.lock().expect("no panics here").push(Call { op: op.clone(), payload: req.clone(), saw });
                         let mut reply = answer(&op, &req).as_object().cloned().unwrap_or_default();
                         reply.insert("id".into(), req.get("id").cloned().unwrap_or(Value::Null));
@@ -328,7 +327,7 @@ impl RealEngine {
             let mut child = cmd.spawn().expect("the engine binary is built");
             let stdout = child.stdout.take().expect("piped");
             let mut lines = BufReader::new(stdout).lines();
-            let listening = lines.by_ref().take(200).any(|l| l.map(|l| l.starts_with("LISTENING")).unwrap_or(false));
+            let listening = lines.by_ref().take(200).any(|l| l.is_ok_and(|l| l.starts_with("LISTENING")));
             if !listening {
                 let _ = child.kill();
                 let _ = child.wait();

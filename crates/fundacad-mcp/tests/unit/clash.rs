@@ -32,16 +32,18 @@ fn steps_that_were_not_checked_are_not_counted_as_clear() {
     let cut = json!({"pairs": [], "clearances": [], "truncated": true, "checked": [{"id": "body1", "name": "Frame"}, {"id": "body2", "name": "Slider"}],
                      "message": "Stopped after checking 400 candidate pairs; pick a smaller set of bodies for a full sweep."});
     let text = sweep_report(
-        "press",
-        "mm",
+        SweepRequest {
+            param: "press",
+            unit: "mm",
+            clearance: 0.0,
+            asked: &["Frame".to_string(), "Slider".to_string()],
+        },
         &[
             Step { value: 0.0, reply: Ok(clear) },
             Step { value: 6.0, reply: Ok(cut) },
             Step { value: 12.0, reply: Ok(partial) },
             Step { value: 13.0, reply: Err("the geometry engine could not be reached".into()) },
         ],
-        0.0,
-        &["Frame".to_string(), "Slider".to_string()],
     );
     assert!(text.starts_with("No overlaps at any of the 3 checked steps. 1 step could not be checked."), "{text}");
     assert!(text.contains("1 step had failed features"), "{text}");
@@ -55,7 +57,10 @@ fn steps_that_were_not_checked_are_not_counted_as_clear() {
         text.contains("Slider was not built at 1 step (press = 12 mm), so its pairs were not checked there."),
         "{text}"
     );
-    let none = sweep_report("press", "mm", &[Step { value: 0.0, reply: Err("x".into()) }], 1.0, &[]);
+    let none = sweep_report(
+        SweepRequest { param: "press", unit: "mm", clearance: 1.0, asked: &[] },
+        &[Step { value: 0.0, reply: Err("x".into()) }],
+    );
     assert!(none.starts_with("None of the 1 steps could be checked.\n"), "{none}");
 }
 
@@ -78,11 +83,8 @@ fn a_pair_that_was_not_tested_is_never_called_clear() {
     assert!(report(&clear, 0.0, Page::all(), false).starts_with("No bodies overlap."));
 
     let swept = sweep_report(
-        "press",
-        "mm",
+        SweepRequest { param: "press", unit: "mm", clearance: 0.0, asked: &[] },
         &[Step { value: 0.0, reply: Ok(clear) }, Step { value: 4.0, reply: Ok(r) }],
-        0.0,
-        &[],
     );
     assert!(swept.contains("press = 0: clear\n"), "{swept}");
     assert!(swept.contains("press = 4: no overlap found (body1 not judged, its pairs not checked)"), "{swept}");
@@ -99,7 +101,10 @@ fn a_failed_step_says_why_each_feature_failed() {
     let failed = json!({"pairs": [], "clearances": [],
                         "errors": [{"feature_id": "mech1", "message": "joint pin2 stays 0.8 mm apart, the linkage cannot close"},
                                    {"feature_id": "ex3", "message": "nothing to cut"}]});
-    let text = sweep_report("press", "mm", &[Step { value: 11.0, reply: Ok(failed) }], 0.0, &[]);
+    let text = sweep_report(
+        SweepRequest { param: "press", unit: "mm", clearance: 0.0, asked: &[] },
+        &[Step { value: 11.0, reply: Ok(failed) }],
+    );
     assert!(
         text.contains(
             "press = 11: clear (features failed: mech1: joint pin2 stays 0.8 mm apart, the linkage cannot close; ex3: nothing to cut)"
@@ -115,11 +120,8 @@ fn a_sweep_names_where_it_clashes() {
     let clear = json!({"pairs": [], "clearances": [{"a": "body1", "b": "body2", "aName": "Head", "bName": "Slider",
                                                    "distance": 0.4, "pointA": [0, 0, 0], "pointB": [0, 0, 0.4]}]});
     let text = sweep_report(
-        "press",
-        "mm",
+        SweepRequest { param: "press", unit: "mm", clearance: 1.0, asked: &[] },
         &[Step { value: 0.0, reply: Ok(clear) }, Step { value: 4.0, reply: Ok(clash) }],
-        1.0,
-        &[],
     );
     assert!(text.starts_with("Overlaps at 1 of 2 steps: press = 4 mm."), "{text}");
     assert!(text.contains("0.4 mm (body1 \"Head\" / body2 \"Slider\", at press = 0 mm)"), "{text}");
@@ -224,7 +226,7 @@ fn a_sweep_step_with_a_long_list_sums_it_and_shows_its_largest_pairs() {
     let r = a_bar_through_pins();
     let steps = [Step { value: 1.0, reply: Ok(r.clone()) }, Step { value: 2.0, reply: Ok(r) }];
     let top: Vec<String> = (3..=11).map(|b| format!("body1/body{b} 4 mm3")).collect();
-    let text = sweep_report("lift", "mm", &steps, 0.0, &[]);
+    let text = sweep_report(SweepRequest { param: "lift", unit: "mm", clearance: 0.0, asked: &[] }, &steps);
     let step = format!(
         "CLASH 13 pairs, 57 mm3 in all, largest first: body1/body2 9 mm3, {} and 3 more, closest body1/body21 1 mm",
         top.join(", ")
@@ -237,14 +239,24 @@ fn a_sweep_step_with_a_long_list_sums_it_and_shows_its_largest_pairs() {
         )
     );
 
-    let rest = sweep_paged("lift", "mm", &steps[..1], 0.0, &[], Page { offset: 10, limit: 10 }, false);
+    let rest = sweep_paged(
+        SweepRequest { param: "lift", unit: "mm", clearance: 0.0, asked: &[] },
+        &steps[..1],
+        Page { offset: 10, limit: 10 },
+        false,
+    );
     assert_eq!(
         rest,
         "Overlaps at 1 of 1 steps: lift = 1 mm.\nlift = 1: CLASH 13 pairs, 57 mm3 in all, largest first, pairs 11 to 13: \
          body1/body12 4 mm3, body1/body13 4 mm3, body1/body14 4 mm3, closest body1/body21 1 mm"
     );
 
-    let full = sweep_paged("lift", "mm", &steps[..1], 0.0, &[], Page::all(), true);
+    let full = sweep_paged(
+        SweepRequest { param: "lift", unit: "mm", clearance: 0.0, asked: &[] },
+        &steps[..1],
+        Page::all(),
+        true,
+    );
     let every: Vec<String> = (2..=14).map(|b| format!("body1/body{b} {} mm3", if b == 2 { 9 } else { 4 })).collect();
     assert_eq!(
         full,

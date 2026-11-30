@@ -9,7 +9,7 @@ const SOURCE: &str = include_str!("schema.json");
 
 fn tables() -> &'static Value {
     static TABLES: OnceLock<Value> = OnceLock::new();
-    TABLES.get_or_init(|| serde_json::from_str(SOURCE).expect("schema.json is this crate's own"))
+    TABLES.get_or_init(|| serde_json::from_str(SOURCE).unwrap_or_default())
 }
 
 fn table(key: &str) -> &'static serde_json::Map<String, Value> {

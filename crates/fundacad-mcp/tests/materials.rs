@@ -44,10 +44,7 @@ fn a_material_goes_on_a_body_and_a_face_and_comes_off_again() {
         ok(mcp.call("material_set", json!({"from": "m-glass", "name": "Green glass", "attenuationColor": "#2a8f6a"})));
     assert!(made.contains("Created m-green-glass"), "{made}");
     ok(mcp.call("material_assign", json!({"material": "m-green-glass", "bodies": ["body1"]})));
-    ok(mcp.call(
-        "material_assign",
-        json!({"material": "m-steel", "faces": [face.clone(), {"body": "body1", "face": 4}]}),
-    ));
+    ok(mcp.call("material_assign", json!({"material": "m-steel", "faces": [face, {"body": "body1", "face": 4}]})));
 
     let list = ok(mcp.call("material_list", json!({})));
     assert!(list.contains("worn by bodies body1"), "{list}");
@@ -134,7 +131,7 @@ fn a_filleted_face_keeps_one_material_and_the_number_measure_shows() {
     let mut mcp = Mcp::start(&BTreeMap::new(), &std::env::temp_dir());
     box_part(&mut mcp);
     let top = json!({"kind": "face", "by": "nearest", "point": [0, 0, 5], "body": "body1"});
-    ok(mcp.call("material_assign", json!({"material": "m-steel", "faces": [top.clone()]})));
+    ok(mcp.call("material_assign", json!({"material": "m-steel", "faces": [top]})));
     ok(mcp.call(
         "feature_add",
         json!({"feature": {"id": "soft", "type": "fillet", "radius": 1,
@@ -142,7 +139,7 @@ fn a_filleted_face_keeps_one_material_and_the_number_measure_shows() {
     ));
 
     // No build between the fillet and this: the assign has to catch up first.
-    ok(mcp.call("material_assign", json!({"material": "m-glass", "faces": [top.clone()]})));
+    ok(mcp.call("material_assign", json!({"material": "m-glass", "faces": [top]})));
     let saved = saved_document(&mut mcp, "second");
     let keys = saved["faceMaterials"].as_object().expect("the face keys");
     assert_eq!(keys.len(), 1, "{saved}");

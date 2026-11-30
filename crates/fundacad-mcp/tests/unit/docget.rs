@@ -73,7 +73,7 @@ fn a_key_with_dots_and_a_plain_body_is_not_a_range() {
 
 fn import(nodes: usize) -> Value {
     let list: Vec<Value> = (0..nodes).map(|i| json!({"name": format!("n{i}"), "parent": 0})).collect();
-    json!([{"type": "import", "id": "f1", "nodes": list.clone(), "parts": list}, {"type": "box", "id": "bx1"}])
+    json!([{"type": "import", "id": "f1", "nodes": list, "parts": list}, {"type": "box", "id": "bx1"}])
 }
 
 #[test]

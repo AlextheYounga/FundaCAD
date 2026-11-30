@@ -4,7 +4,9 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+use crate::docfile;
 use crate::link::EngineLink;
+use base64::engine as base64_engine;
 
 const CHUNK: usize = 16 * 1024 * 1024;
 
@@ -12,10 +14,10 @@ fn reply_result(reply: &Value, op: &str) -> Result<Value, String> {
     if reply.get("ok") == Some(&json!(true)) {
         return Ok(reply.get("result").cloned().unwrap_or_else(|| json!({})));
     }
-    let why = reply
-        .get("error")
-        .map(|e| e.get("message").and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string))
-        .unwrap_or_else(|| reply.to_string());
+    let why = reply.get("error").map_or_else(
+        || reply.to_string(),
+        |e| e.get("message").and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string),
+    );
     Err(format!("{op}: {why}"))
 }
 
@@ -35,7 +37,7 @@ pub fn engine_problem(e: &str) -> String {
 /// None when the engine has no such blob. Checked against the hash, so a torn or stale
 /// file on the engine's side is never written into a document.
 pub async fn fetch(link: &EngineLink, hash: &str) -> Result<Option<Vec<u8>>, String> {
-    let b64 = base64::engine::general_purpose::STANDARD;
+    let b64 = base64_engine::general_purpose::STANDARD;
     let mut data: Vec<u8> = Vec::new();
     loop {
         let reply =
@@ -44,7 +46,8 @@ pub async fn fetch(link: &EngineLink, hash: &str) -> Result<Option<Vec<u8>>, Str
         if r.get("missing") == Some(&json!(true)) {
             return Ok(None);
         }
-        let size = r.get("size").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let size = usize::try_from(r.get("size").and_then(Value::as_u64).unwrap_or(0))
+            .map_err(|_| "blobRead: the blob is too large for this platform")?;
         let piece = r
             .get("data")
             .and_then(Value::as_str)
@@ -58,7 +61,7 @@ pub async fn fetch(link: &EngineLink, hash: &str) -> Result<Option<Vec<u8>>, Str
             break;
         }
     }
-    if crate::docfile::hash(&data) != hash {
+    if docfile::hash(&data) != hash {
         return Ok(None);
     }
     Ok(Some(data))
@@ -77,7 +80,7 @@ pub async fn push(link: &EngineLink, blobs: &[(String, Vec<u8>)]) -> Result<usiz
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let b64 = base64::engine::general_purpose::STANDARD;
+    let b64 = base64_engine::general_purpose::STANDARD;
     let mut sent = 0;
     for (hash, data) in blobs.iter().filter(|(h, _)| missing.contains(&h.as_str())) {
         let mut offset = 0;

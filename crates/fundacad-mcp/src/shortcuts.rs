@@ -3,6 +3,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::describe;
+use crate::model;
+use crate::schema;
 use fundacad_core::schema::SketchEntity;
 use serde_json::{json, Map, Value};
 
@@ -242,10 +245,10 @@ fn corners(sid: &str, e: &mut Map<String, Value>) -> Result<Option<String>, Stri
     let id = e.get("id").and_then(Value::as_str).unwrap_or("rectangle");
     Ok(Some(format!(
         "{id} from corners became {} x {} centred at ({}, {})",
-        crate::describe::g_format(r(w)),
-        crate::describe::g_format(r(h)),
-        crate::describe::g_format(r((a.0 + b.0) / 2.0)),
-        crate::describe::g_format(r((a.1 + b.1) / 2.0))
+        describe::g_format(r(w)),
+        describe::g_format(r(h)),
+        describe::g_format(r((a.0 + b.0) / 2.0)),
+        describe::g_format(r((a.1 + b.1) / 2.0))
     )))
 }
 
@@ -337,7 +340,7 @@ fn check_entities(sid: &str, entities: &[Value], kept: &[Value]) -> Result<(), S
                 ));
             }
             SketchEntity::Invalid(inv) => {
-                let why = match crate::model::missing_field_of(&inv.error) {
+                let why = match model::missing_field_of(&inv.error) {
                     Some(k) => format!("is missing the field \"{k}\""),
                     None => format!("is malformed: {}", inv.error),
                 };
@@ -348,8 +351,7 @@ fn check_entities(sid: &str, entities: &[Value], kept: &[Value]) -> Result<(), S
         let unread: Vec<String> =
             parsed.extra().map(|x| x.keys().map(|k| format!("\"{k}\"")).collect()).unwrap_or_default();
         if !unread.is_empty() {
-            let doc =
-                crate::schema::sketch_entities().get(kind).map(|d| format!(" A {kind} is {d}.")).unwrap_or_default();
+            let doc = schema::sketch_entities().get(kind).map(|d| format!(" A {kind} is {d}.")).unwrap_or_default();
             return Err(format!(
                 "{sid}: {name} ({kind}) has {} {}, which a build would ignore rather than use.{doc}",
                 if unread.len() == 1 { "the field" } else { "the fields" },

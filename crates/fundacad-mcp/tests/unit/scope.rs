@@ -70,7 +70,7 @@ fn unix_roots_home_and_what_holds_home_are_never_allowed_folders() {
     let home = base.path().join("home").join("me");
     std::fs::create_dir_all(&home).unwrap();
     let (scope, refused) =
-        PathScope::new(vec![], vec![PathBuf::from("/"), home.clone(), base.path().join("home")], Some(home.clone()));
+        PathScope::new(vec![], vec![PathBuf::from("/"), home.clone(), base.path().join("home")], Some(home));
     assert!(scope.folders().is_empty(), "{:?}", scope.folders());
     assert_eq!(refused.len(), 3, "{refused:?}");
     assert!(refused[0].contains("root"), "{}", refused[0]);

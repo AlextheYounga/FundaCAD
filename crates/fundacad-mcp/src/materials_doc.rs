@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{Map, Value};
 
+use crate::face_prints;
 use crate::materials::{self, Field, FIELDS, KNOWN_KEYS, NODE_TYPES, SURFACE_KINDS};
 use crate::mesh::MeshBody;
 use crate::model::{Doc, DocumentError};
@@ -410,7 +411,7 @@ pub fn remove(doc: &mut Doc, ids: &[String]) -> Result<Uses, DocumentError> {
                 dropped.bodies.push(body.clone());
             }
             !wears
-        })
+        });
     });
     edit_map(doc, "faceMaterials", |m| {
         m.retain(|key, held| {
@@ -422,7 +423,7 @@ pub fn remove(doc: &mut Doc, ids: &[String]) -> Result<Uses, DocumentError> {
                 keys.push(key.clone());
             }
             !wears
-        })
+        });
     });
     edit_map(doc, "facePrints", |m| m.retain(|key, _| !keys.contains(key)));
     let lib = library(doc).into_iter().filter(|m| !m["id"].as_str().is_some_and(|id| gone.contains(id))).collect();
@@ -542,11 +543,11 @@ pub fn write_prints(doc: &mut Doc, prints: Vec<(String, Value)>) {
     edit_map(doc, "facePrints", |m| m.extend(prints));
 }
 
-fn placed_faces<'a>(doc: &'a Doc, mesh: &[MeshBody]) -> Vec<crate::face_prints::Placed<'a>> {
+fn placed_faces<'a>(doc: &'a Doc, mesh: &[MeshBody]) -> Vec<face_prints::Placed<'a>> {
     let none = Map::new();
     let map = |key: &str| doc.get(key).and_then(Value::as_object);
     let prints = map("facePrints").unwrap_or(&none);
-    map("faceMaterials").map_or(vec![], |materials| crate::face_prints::placed(materials, prints, mesh))
+    map("faceMaterials").map_or(vec![], |materials| face_prints::placed(materials, prints, mesh))
 }
 
 /// For `material_list`, given the mesh of the document's current build. `wearers` names the saved numbers, and those
@@ -584,7 +585,7 @@ pub fn rekey_faces(doc: &mut Doc, mesh: &[MeshBody]) {
     }
     let none = Map::new();
     let prints = doc.get("facePrints").and_then(Value::as_object).unwrap_or(&none);
-    let (materials, prints) = crate::face_prints::rekeyed(materials, prints, mesh);
+    let (materials, prints) = face_prints::rekeyed(materials, prints, mesh);
     edit_map(doc, "faceMaterials", |m| *m = materials);
     edit_map(doc, "facePrints", |m| *m = prints);
 }

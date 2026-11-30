@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::model::{self, Doc};
+use std::f64;
 
 type P = (f64, f64);
 
@@ -89,7 +90,7 @@ fn circumcenter(a: P, b: P, c: P) -> Option<(P, f64)> {
 fn arc_body(s: P, e: P, m: P) -> Option<Body> {
     let (c, r) = circumcenter(s, m, e)?;
     let ang = |q: P| (q.1 - c.1).atan2(q.0 - c.0);
-    let tau = std::f64::consts::TAU;
+    let tau = f64::consts::TAU;
     let a0 = ang(s);
     let ccw = |q: P| (ang(q) - a0).rem_euclid(tau);
     let (dm, de) = (ccw(m), ccw(e));
@@ -109,7 +110,7 @@ fn body_dist(b: &Body, q: P) -> f64 {
         Body::Segs(pts) => pts.windows(2).map(|w| seg_dist(q, w[0], w[1])).fold(f64::INFINITY, f64::min),
         Body::Circle(c, r) => ((q.0 - c.0).hypot(q.1 - c.1) - r).abs(),
         Body::Arc { c, r, a0, sweep } => {
-            let tau = std::f64::consts::TAU;
+            let tau = f64::consts::TAU;
             let a = (q.1 - c.1).atan2(q.0 - c.0);
             let rel = if *sweep >= 0.0 { (a - a0).rem_euclid(tau) } else { (a0 - a).rem_euclid(tau) };
             if rel <= sweep.abs() {
@@ -164,7 +165,7 @@ fn read(params: Option<&Map<String, Value>>, e: &Value) -> Option<Ent> {
             let (w, h) = (num(params, &e["width"], None)?.0, num(params, &e["height"], None)?.0);
             let k = rect_corners(c, w, h, num(params, &e["angle"], Some(0.0))?.0);
             ent.body = Some(Body::Segs(vec![k[0], k[1], k[2], k[3], k[0]]));
-            ent.ends = (0..4).map(|i| end(i as i64, (k[i], false), false)).collect();
+            ent.ends = (0..4).map(|i| end(i64::try_from(i).unwrap_or_default(), (k[i], false), false)).collect();
         }
         "spline" | "bspline" => {
             let key = if kind == "spline" { "points" } else { "poles" };
@@ -405,7 +406,7 @@ fn root(parent: &mut BTreeMap<(String, i64), (String, i64)>, k: &(String, i64)) 
 }
 
 /// Where end `p` of entity `e` sits in the document now, and a writer for it.
-fn end_slot<'a>(e: &'a mut Value, p: i64) -> Option<(&'a mut Value, &'static str, &'static str)> {
+fn end_slot(e: &mut Value, p: i64) -> Option<(&mut Value, &'static str, &'static str)> {
     match e["type"].as_str()? {
         "line" | "arc" => Some((e, if p == 0 { "x1" } else { "x2" }, if p == 0 { "y1" } else { "y2" })),
         "spline" | "bspline" => {
@@ -526,7 +527,8 @@ pub fn tie(doc: &mut Doc, sketch: &str, tolerance: Option<f64>) -> Result<Tied, 
             out.skipped.push(format!("{}:{}", u.entity, u.p));
             continue;
         }
-        let cs = f.as_object_mut().expect("a feature is an object").entry("constraints").or_insert_with(|| json!([]));
+        let Some(feature) = f.as_object_mut() else { continue };
+        let cs = feature.entry("constraints").or_insert_with(|| json!([]));
         if let Some(a) = cs.as_array_mut() {
             a.push(constraint.clone());
         }

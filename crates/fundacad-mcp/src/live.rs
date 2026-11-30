@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::link::{args, EngineLink};
 use crate::model::Doc;
+use std::fmt as std_fmt;
+use std::io;
+use tokio::time as tokio_time;
 
 /// The app collects on its own publish loop, so this is measured in polls, not in build time.
 pub const ADOPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,13 +59,13 @@ impl LiveError {
     }
 }
 
-impl std::fmt::Display for LiveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl std_fmt::Display for LiveError {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         f.write_str(self.message())
     }
 }
 
-fn lost(e: std::io::Error) -> LiveError {
+fn lost(e: io::Error) -> LiveError {
     LiveError::Lost(e.to_string())
 }
 
@@ -119,7 +122,7 @@ impl LiveLink {
                 return Ok((st, waited));
             }
             waited = true;
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio_time::sleep(POLL_INTERVAL).await;
         }
     }
 
@@ -230,7 +233,7 @@ impl LiveLink {
     async fn await_adoption(&mut self, link: &EngineLink, proposal: &str) -> Result<i64, LiveError> {
         let deadline = Instant::now() + ADOPT_TIMEOUT;
         while Instant::now() < deadline {
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio_time::sleep(POLL_INTERVAL).await;
             let st = self.state(link).await?;
             if st.get("attached") != Some(&json!(true)) {
                 return Err(LiveError::NoAppOpen("the FundaCAD window closed before the edit was applied".into()));
@@ -247,8 +250,7 @@ impl LiveLink {
             let applied = status
                 .get("applied")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().any(|v| v.as_str() == Some(proposal)))
-                .unwrap_or(false);
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(proposal)));
             if applied {
                 self.base = Some(st.get("revision").and_then(Value::as_i64).unwrap_or(0));
                 self.title = st.get("title").and_then(Value::as_str).map(str::to_string);

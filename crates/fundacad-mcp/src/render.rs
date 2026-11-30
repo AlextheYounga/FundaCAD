@@ -3,10 +3,45 @@
 
 use std::collections::BTreeMap;
 
+use crate::mesh;
+use num_traits::ToPrimitive;
 use serde_json::Value;
+use std::array;
 
 pub type Vec3 = [f64; 3];
 pub type Rgb = [u8; 3];
+
+#[derive(Clone, Copy)]
+pub struct Projection {
+    pub centre: [f64; 2],
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ClipPlane {
+    pub normal: Vec3,
+    pub offset: f64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub start: Vec3,
+    pub end: Vec3,
+}
+
+#[derive(Clone, Copy)]
+pub struct Stroke {
+    pub color: Rgb,
+    pub bias: f64,
+}
+
+struct Pixel {
+    x: u32,
+    y: u32,
+    depth: f64,
+}
 
 /// In VIEW space (x right, y up, z toward the viewer), just off the camera axis: dead-on is flat and unreadable.
 pub const LIGHT_RAW: Vec3 = [0.35, 0.45, 1.0];
@@ -57,10 +92,10 @@ pub fn stress_color(t: f64) -> Rgb {
     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     let span = (STRESS_STOPS.len() - 1) as f64;
     let at = t * span;
-    let k = (at.floor() as usize).min(STRESS_STOPS.len() - 2);
+    let k = at.floor().to_usize().unwrap_or_default().min(STRESS_STOPS.len() - 2);
     let f = at - k as f64;
     let (a, b) = (STRESS_STOPS[k], STRESS_STOPS[k + 1]);
-    std::array::from_fn(|c| (f64::from(a[c]) + (f64::from(b[c]) - f64::from(a[c])) * f).round() as u8)
+    array::from_fn(|c| (f64::from(a[c]) + (f64::from(b[c]) - f64::from(a[c])) * f).round().to_u8().unwrap_or_default())
 }
 
 /// Which way a named section axis points. `at` is then a coordinate on it.
@@ -179,7 +214,8 @@ pub fn fit_scale(pts_view: &[Vec3], width: u32, height: u32, margin: f64) -> ([f
 
 /// Screen y runs DOWN and world up runs up, hence the negation: get it wrong and every render is
 /// upside down while nothing else looks off.
-pub fn project(v: Vec3, centre: [f64; 2], scale: f64, width: u32, height: u32) -> Vec3 {
+pub fn project(v: Vec3, projection: Projection) -> Vec3 {
+    let Projection { centre, scale, width, height } = projection;
     [(v[0] - centre[0]) * scale + f64::from(width) / 2.0, f64::from(height) / 2.0 - (v[1] - centre[1]) * scale, v[2]]
 }
 
@@ -191,7 +227,7 @@ pub fn polyline_points(poly: &Value) -> Vec<Vec3> {
     };
     let mut flat: Vec<f64> = Vec::new();
     flatten(&source, &mut flat);
-    if flat.len() < 6 || flat.len() % 3 != 0 {
+    if flat.len() < 6 || !flat.len().is_multiple_of(3) {
         return Vec::new();
     }
     flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
@@ -275,7 +311,9 @@ pub fn section_plane(spec: &Value, bounds: Option<(Vec3, Vec3)>) -> Result<Optio
 
 /// Sutherland-Hodgman on three vertices, giving 0 to 2 triangles. No cap: a sectioned solid renders
 /// hollow, showing the inside surfaces a cap would hide.
-pub fn clip_triangle(p0: Vec3, p1: Vec3, p2: Vec3, normal: Vec3, offset: f64) -> Vec<[Vec3; 3]> {
+pub fn clip_triangle(points: [Vec3; 3], plane: ClipPlane) -> Vec<[Vec3; 3]> {
+    let [p0, p1, p2] = points;
+    let ClipPlane { normal, offset } = plane;
     let pts = [p0, p1, p2];
     let s: Vec<f64> = pts.iter().map(|p| dot(normal, *p) - offset).collect();
     let keep: Vec<bool> = s.iter().map(|v| *v <= 0.0).collect();
@@ -332,9 +370,9 @@ pub fn shade(base: Rgb, normal_view: Vec3) -> Rgb {
     let light = unit(LIGHT_RAW);
     let k = facing * (AMBIENT + (1.0 - AMBIENT) * dot(n, light).max(0.0));
     [
-        (f64::from(base[0]) * k).clamp(0.0, 255.0) as u8,
-        (f64::from(base[1]) * k).clamp(0.0, 255.0) as u8,
-        (f64::from(base[2]) * k).clamp(0.0, 255.0) as u8,
+        (f64::from(base[0]) * k).clamp(0.0, 255.0).to_u8().unwrap_or_default(),
+        (f64::from(base[1]) * k).clamp(0.0, 255.0).to_u8().unwrap_or_default(),
+        (f64::from(base[2]) * k).clamp(0.0, 255.0).to_u8().unwrap_or_default(),
     ]
 }
 
@@ -360,35 +398,36 @@ impl Canvas {
         [self.color[at], self.color[at + 1], self.color[at + 2]]
     }
 
-    fn put(&mut self, x: u32, y: u32, rgb: Rgb, z: f64) {
+    fn put(&mut self, pixel: Pixel, rgb: Rgb) {
+        let Pixel { x, y, depth } = pixel;
         let i = (y as usize) * (self.w as usize) + x as usize;
-        self.depth[i] = z;
+        self.depth[i] = depth;
         self.color[i * 3..i * 3 + 3].copy_from_slice(&rgb);
     }
 
     /// Depth-tested per pixel over its bounding box. Back-facing and degenerate triangles fail the edge
     /// function's sign test, so a closed solid draws roughly half its triangles.
-    pub fn triangle(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, rgb: Rgb) {
-        self.fill(p0, p1, p2, |_, _| rgb);
+    pub fn triangle(&mut self, points: [Vec3; 3], rgb: Rgb) {
+        self.fill(points, |_, _| rgb);
     }
 
     /// Colour blended from one per corner, for a value that varies across the surface.
-    pub fn triangle_blend(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, rgb: [Rgb; 3]) {
-        self.fill(p0, p1, p2, |w0, w1| mix([1.0 - w0 - w1, w1, w0], &rgb));
+    pub fn triangle_blend(&mut self, points: [Vec3; 3], rgb: [Rgb; 3]) {
+        self.fill(points, |w0, w1| mix([1.0 - w0 - w1, w1, w0], &rgb));
     }
 
     /// `colour` gets the barycentric weights of p2 and p1, in that order.
-    fn fill(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, colour: impl Fn(f64, f64) -> Rgb) {
+    fn fill(&mut self, [p0, p1, p2]: [Vec3; 3], colour: impl Fn(f64, f64) -> Rgb) {
         let xs = [p0[0], p1[0], p2[0]];
         let ys = [p0[1], p1[1], p2[1]];
-        let lo_x = xs.iter().cloned().fold(f64::INFINITY, f64::min).floor();
-        let hi_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max).ceil();
-        let lo_y = ys.iter().cloned().fold(f64::INFINITY, f64::min).floor();
-        let hi_y = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max).ceil();
-        let x0 = lo_x.max(0.0) as u32;
-        let x1 = ((hi_x + 1.0).min(f64::from(self.w))).max(0.0) as u32;
-        let y0 = lo_y.max(0.0) as u32;
-        let y1 = ((hi_y + 1.0).min(f64::from(self.h))).max(0.0) as u32;
+        let lo_x = xs.iter().copied().fold(f64::INFINITY, f64::min).floor();
+        let hi_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil();
+        let lo_y = ys.iter().copied().fold(f64::INFINITY, f64::min).floor();
+        let hi_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil();
+        let x0 = lo_x.max(0.0).to_u32().unwrap_or_default();
+        let x1 = ((hi_x + 1.0).min(f64::from(self.w))).max(0.0).to_u32().unwrap_or_default();
+        let y0 = lo_y.max(0.0).to_u32().unwrap_or_default();
+        let y1 = ((hi_y + 1.0).min(f64::from(self.h))).max(0.0).to_u32().unwrap_or_default();
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -408,7 +447,7 @@ impl Canvas {
                 let depth = p0[2] + w1 * (p1[2] - p0[2]) + w0 * (p2[2] - p0[2]);
                 let i = (y as usize) * (self.w as usize) + x as usize;
                 if depth > self.depth[i] {
-                    self.put(x, y, colour(w0, w1), depth);
+                    self.put(Pixel { x, y, depth }, colour(w0, w1));
                 }
             }
         }
@@ -416,12 +455,14 @@ impl Canvas {
 
     /// Depth-tested with a bias toward the viewer: an edge lies exactly ON its two faces, and at equal
     /// depth the outline would come out dashed.
-    pub fn line(&mut self, a: Vec3, b: Vec3, rgb: Rgb, bias: f64) {
+    pub fn line(&mut self, segment: Segment, stroke: Stroke) {
+        let Segment { start: a, end: b } = segment;
+        let Stroke { color: rgb, bias } = stroke;
         let steps = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
         if !steps.is_finite() {
             return;
         }
-        let n = steps as i64 + 1;
+        let Some(n) = steps.to_i64().and_then(|steps| steps.checked_add(1)) else { return };
         if n > 4 * i64::from(self.w + self.h) {
             return; // a line this long is off-screen garbage, not geometry
         }
@@ -433,10 +474,10 @@ impl Canvas {
                 continue;
             }
             let z = a[2] + (b[2] - a[2]) * t + bias;
-            let (x, y) = (x as u32, y as u32);
+            let (Some(x), Some(y)) = (x.to_u32(), y.to_u32()) else { continue };
             let i = (y as usize) * (self.w as usize) + x as usize;
             if z >= self.depth[i] {
-                self.put(x, y, rgb, z);
+                self.put(Pixel { x, y, depth: z }, rgb);
             }
         }
     }
@@ -463,7 +504,7 @@ impl Drawable for Value {
         floats(self.get("positions"))
     }
     fn indices(&self) -> Vec<usize> {
-        floats(self.get("indices")).into_iter().map(|v| v as usize).collect()
+        floats(self.get("indices")).into_iter().filter_map(|value| value.to_usize()).collect()
     }
     fn face_ids(&self) -> Vec<f64> {
         floats(self.get("faceIds"))
@@ -473,7 +514,7 @@ impl Drawable for Value {
     }
 }
 
-impl Drawable for crate::mesh::MeshBody {
+impl Drawable for mesh::MeshBody {
     fn body_id(&self) -> Option<&str> {
         self.info.get("id").and_then(Value::as_str)
     }
@@ -584,10 +625,12 @@ fn blend_at(p: Vec3, tri: &[Vec3; 3], rgb: &[Rgb; 3]) -> Rgb {
 
 /// Three colours weighted, the weights summing to one.
 fn mix(w: [f64; 3], rgb: &[Rgb; 3]) -> Rgb {
-    std::array::from_fn(|c| {
+    array::from_fn(|c| {
         (w[0] * f64::from(rgb[0][c]) + w[1] * f64::from(rgb[1][c]) + w[2] * f64::from(rgb[2][c]))
             .round()
-            .clamp(0.0, 255.0) as u8
+            .clamp(0.0, 255.0)
+            .to_u8()
+            .unwrap_or_default()
     })
 }
 
@@ -638,7 +681,7 @@ pub fn render<M: Drawable>(meshes: &[M], req: &ViewRequest) -> Result<Canvas, St
             }
             let mut colour = base;
             if let Some(faces) = paint.map(|p| &p.faces).filter(|f| !f.is_empty() && t < face_ids.len()) {
-                colour = faces.get(&(face_ids[t] as u64)).copied().unwrap_or(base);
+                colour = faces.get(&face_ids[t].to_u64().unwrap_or_default()).copied().unwrap_or(base);
             }
             if let Some(want) = want {
                 if t < face_ids.len() && want.iter().any(|f| *f as f64 == face_ids[t]) {
@@ -653,7 +696,7 @@ pub fn render<M: Drawable>(meshes: &[M], req: &ViewRequest) -> Result<Canvas, St
             match plane {
                 None => tris.push(([a, b, c], corners)),
                 Some((n, d)) => {
-                    for piece in clip_triangle(a, b, c, n, d) {
+                    for piece in clip_triangle([a, b, c], ClipPlane { normal: n, offset: d }) {
                         let rgb =
                             if painted.is_some() { piece.map(|p| blend_at(p, &[a, b, c], &corners)) } else { corners };
                         tris.push((piece, rgb));
@@ -708,24 +751,25 @@ pub fn render<M: Drawable>(meshes: &[M], req: &ViewRequest) -> Result<Canvas, St
     // it is the same visual nudge on a 2 mm part and a 2 m one.
     let zs: Vec<f64> = pool.iter().map(|p| p[2]).collect();
     let span_z =
-        zs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - zs.iter().cloned().fold(f64::INFINITY, f64::min);
+        zs.iter().copied().fold(f64::NEG_INFINITY, f64::max) - zs.iter().copied().fold(f64::INFINITY, f64::min);
     let bias = if span_z == 0.0 { 1.0 } else { span_z } * 1e-3;
+    let projection = Projection { centre, scale, width: plot_w, height: req.height };
 
     for (tri, colours) in &tris {
         let v: Vec<Vec3> = tri.iter().map(|p| to_view(*p, &basis)).collect();
-        let scr: Vec<Vec3> = v.iter().map(|p| project(*p, centre, scale, plot_w, req.height)).collect();
+        let scr: Vec<Vec3> = v.iter().map(|p| project(*p, projection)).collect();
         let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
         if colours[1] == colours[0] && colours[2] == colours[0] {
-            canvas.triangle(scr[0], scr[1], scr[2], shade(colours[0], n));
+            canvas.triangle([scr[0], scr[1], scr[2]], shade(colours[0], n));
         } else {
             let lit = colours.map(|c| shade(c, n));
-            canvas.triangle_blend(scr[0], scr[1], scr[2], lit);
+            canvas.triangle_blend([scr[0], scr[1], scr[2]], lit);
         }
     }
     for (a, b) in &segs {
-        let sa = project(to_view(*a, &basis), centre, scale, plot_w, req.height);
-        let sb = project(to_view(*b, &basis), centre, scale, plot_w, req.height);
-        canvas.line(sa, sb, EDGE_COLOR, bias);
+        let sa = project(to_view(*a, &basis), projection);
+        let sb = project(to_view(*b, &basis), projection);
+        canvas.line(Segment { start: sa, end: sb }, Stroke { color: EDGE_COLOR, bias });
     }
     if req.color_bar {
         draw_color_bar(&mut canvas);

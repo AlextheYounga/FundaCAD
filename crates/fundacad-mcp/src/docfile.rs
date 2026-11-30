@@ -5,9 +5,22 @@
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
+use crate::app_session;
+use crate::link;
+use crate::model;
+use base64::engine as base64_engine;
 use base64::Engine as _;
-use blake2::digest::{Update, VariableOutput};
+use blake2::digest::consts::U16;
+use blake2::{Blake2b, Digest};
+use flate2::read as flate2_read;
 use serde_json::{Map, Value};
+use std::collections;
+use std::error;
+use std::fmt as std_fmt;
+use std::fs;
+use std::io;
+use std::process;
+use std::str;
 
 pub const BINARY_EXT: &str = "fundab";
 pub const TEXT_EXT: &str = "funda";
@@ -29,13 +42,13 @@ const MAX_GEOMETRY: u64 = 2 << 30;
 #[derive(Debug, Clone)]
 pub struct DocumentFileError(pub String);
 
-impl std::fmt::Display for DocumentFileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl std_fmt::Display for DocumentFileError {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for DocumentFileError {}
+impl error::Error for DocumentFileError {}
 
 fn fail<T>(message: impl Into<String>) -> Result<T, DocumentFileError> {
     Err(DocumentFileError(message.into()))
@@ -43,9 +56,9 @@ fn fail<T>(message: impl Into<String>) -> Result<T, DocumentFileError> {
 
 /// The store the engine reads, as `link` hands it over.
 pub fn blob_dir() -> PathBuf {
-    crate::link::appenv("BLOB_DIR")
+    link::appenv("BLOB_DIR")
         .filter(|v| !v.is_empty())
-        .map_or_else(|| crate::app_session::app_data_dir().join("blobs"), PathBuf::from)
+        .map_or_else(|| app_session::app_data_dir().join("blobs"), PathBuf::from)
 }
 
 pub fn is_binary_path(path: &Path) -> bool {
@@ -53,20 +66,18 @@ pub fn is_binary_path(path: &Path) -> bool {
 }
 
 pub fn hash(data: &[u8]) -> String {
-    let mut h = blake2::Blake2bVar::new(16).expect("16 is a legal blake2b length");
+    let mut h = Blake2b::<U16>::new();
     h.update(data);
-    hex_digest(h)
+    hex_digest(&h.finalize())
 }
 
-fn hex_digest(h: blake2::Blake2bVar) -> String {
-    let mut out = [0u8; 16];
-    h.finalize_variable(&mut out).expect("16 byte digest");
-    out.iter().map(|b| format!("{b:02x}")).collect()
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The digest and length of what `r` yields, read in chunks so it is never held whole.
 fn hash_stream(mut r: impl Read) -> Option<(String, u64)> {
-    let mut h = blake2::Blake2bVar::new(16).expect("16 is a legal blake2b length");
+    let mut h = Blake2b::<U16>::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut len = 0u64;
     loop {
@@ -76,11 +87,11 @@ fn hash_stream(mut r: impl Read) -> Option<(String, u64)> {
                 h.update(&buf[..n]);
                 len += n as u64;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
-    Some((hex_digest(h), len))
+    Some((hex_digest(&h.finalize()), len))
 }
 
 fn is_hash(s: &str) -> bool {
@@ -93,16 +104,16 @@ fn wrong_geometry<T>() -> Result<T, DocumentFileError> {
 
 // Every reader below has already checked each blob against its hash.
 fn publish(root: &Path, digest: &str, data: &[u8]) -> Result<(), DocumentFileError> {
-    if std::fs::create_dir_all(root).is_err() {
+    if fs::create_dir_all(root).is_err() {
         return fail(format!("cannot write the blob store at {}", root.display()));
     }
     let dest = root.join(format!("{digest}.bbrep"));
     if dest.exists() {
         return Ok(());
     }
-    let tmp = root.join(format!("{digest}.bbrep.tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, data).is_err() || std::fs::rename(&tmp, &dest).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let tmp = root.join(format!("{digest}.bbrep.tmp-{}", process::id()));
+    if fs::write(&tmp, data).is_err() || fs::rename(&tmp, &dest).is_err() {
+        let _ = fs::remove_file(&tmp);
         return fail(format!("cannot write {}", dest.display()));
     }
     Ok(())
@@ -127,7 +138,7 @@ pub fn read_document(path: &Path) -> Result<(Map<String, Value>, Vec<(String, Ve
 pub fn read_document_full(
     path: &Path,
 ) -> Result<(Map<String, Value>, Vec<(String, Vec<u8>)>, Vec<String>), DocumentFileError> {
-    let Ok(raw) = std::fs::read(path) else {
+    let Ok(raw) = fs::read(path) else {
         return fail(format!("No such file: {}", path.display()));
     };
     let tail_is_magic = raw.len() >= 64 && &raw[raw.len() - 64..raw.len() - 56] == TAIL_MAGIC;
@@ -146,7 +157,7 @@ pub fn read_document_full(
     if !doc.contains_key("features") {
         return fail(format!("{} is not a FundaCAD document (no `features`).", path.display()));
     }
-    if let Some(why) = crate::model::shape_problem(&doc) {
+    if let Some(why) = model::shape_problem(&doc) {
         return fail(format!("{} is not a FundaCAD document ({why}).", path.display()));
     }
     Ok((doc, blobs, unread))
@@ -160,11 +171,11 @@ pub fn publish_all(root: &Path, blobs: &[(String, Vec<u8>)]) -> bool {
 
 /// A blob from the local store, only when its bytes still hash to its name.
 pub fn local_blob(root: &Path, digest: &str) -> Option<Vec<u8>> {
-    std::fs::read(root.join(format!("{digest}.bbrep"))).ok().filter(|data| hash(data) == digest)
+    fs::read(root.join(format!("{digest}.bbrep"))).ok().filter(|data| hash(data) == digest)
 }
 
 fn read_json(path: &Path, raw: &[u8]) -> Result<(Value, Vec<(String, Vec<u8>)>), DocumentFileError> {
-    let text = match std::str::from_utf8(raw) {
+    let text = match str::from_utf8(raw) {
         Ok(t) => t,
         Err(e) => return fail(format!("{} is not a FundaCAD document: {e}", path.display())),
     };
@@ -173,18 +184,19 @@ fn read_json(path: &Path, raw: &[u8]) -> Result<(Value, Vec<(String, Vec<u8>)>),
         Err(e) => return fail(format!("{} is not a FundaCAD document: {e}", path.display())),
     };
     let mut blobs = Vec::new();
-    if let Some(geometry) = doc.as_object_mut().and_then(|o| o.remove(GEOMETRY_KEY)).filter(Value::is_object) {
+    let geometry = doc.as_object_mut().and_then(|object| object.remove(GEOMETRY_KEY));
+    if let Some(Value::Object(geometry)) = geometry {
         let mut total: u64 = 0;
-        for (digest, b64) in geometry.as_object().expect("checked") {
-            let Some(b64) = b64.as_str().filter(|_| is_hash(digest)) else {
+        for (digest, b64) in geometry {
+            let Some(b64) = b64.as_str().filter(|_| is_hash(&digest)) else {
                 return fail("this document's embedded geometry is damaged");
             };
             total += (b64.len() / 4 * 3) as u64;
             if total > MAX_TOTAL {
                 return fail("this document expands to more than 8 GiB and was refused");
             }
-            match base64::engine::general_purpose::STANDARD.decode(b64) {
-                Ok(data) if hash(&data) == *digest => blobs.push((digest.clone(), data)),
+            match base64_engine::general_purpose::STANDARD.decode(b64) {
+                Ok(data) if hash(&data) == digest => blobs.push((digest, data)),
                 Ok(_) => return wrong_geometry(),
                 Err(_) => return fail("this document's embedded geometry is damaged"),
             }
@@ -277,7 +289,7 @@ fn importing_features(doc: &Map<String, Value>, digests: &[String]) -> String {
 
 /// Returns the number of geometry blobs embedded.
 pub fn write(path: &Path, doc: &Map<String, Value>, root: Option<&Path>) -> Result<usize, DocumentFileError> {
-    write_with(path, doc, root, &std::collections::HashMap::new())
+    write_with(path, doc, root, &collections::HashMap::new())
 }
 
 /// `fetched` holds geometry from somewhere other than the local store, the engine's socket as a rule.
@@ -285,19 +297,24 @@ pub fn write_with(
     path: &Path,
     doc: &Map<String, Value>,
     root: Option<&Path>,
-    fetched: &std::collections::HashMap<String, Vec<u8>>,
+    fetched: &collections::HashMap<String, Vec<u8>>,
 ) -> Result<usize, DocumentFileError> {
-    write_within(path, doc, root, fetched, MAX_DOC_TEXT)
+    write_within(path, doc, WriteOptions { root, fetched, max_text: MAX_DOC_TEXT })
+}
+
+pub struct WriteOptions<'a> {
+    pub root: Option<&'a Path>,
+    pub fetched: &'a collections::HashMap<String, Vec<u8>>,
+    pub max_text: u64,
 }
 
 /// [`write_with`] refusing a file longer than `max_text` bytes.
 pub fn write_within(
     path: &Path,
     doc: &Map<String, Value>,
-    root: Option<&Path>,
-    fetched: &std::collections::HashMap<String, Vec<u8>>,
-    max_text: u64,
+    options: WriteOptions<'_>,
 ) -> Result<usize, DocumentFileError> {
+    let WriteOptions { root, fetched, max_text } = options;
     if is_binary_path(path) {
         return fail(
             "a .fundab file carries error correction only the FundaCAD app writes. Save as \
@@ -341,7 +358,7 @@ pub fn write_within(
     }
     let mut geometry = Map::new();
     for (digest, data) in blobs {
-        geometry.insert(digest, Value::String(base64::engine::general_purpose::STANDARD.encode(data)));
+        geometry.insert(digest, Value::String(base64_engine::general_purpose::STANDARD.encode(data)));
     }
     let embedded = geometry.len();
     if embedded > 0 {
@@ -358,13 +375,13 @@ pub fn write_within(
     let tmp = path.with_extension(format!(
         "{}.tmp-{}",
         path.extension().map_or(String::new(), |e| e.to_string_lossy().into_owned()),
-        std::process::id()
+        process::id()
     ));
-    if std::fs::write(&tmp, text.as_bytes()).is_err() {
+    if fs::write(&tmp, text.as_bytes()).is_err() {
         return fail(format!("cannot write {}", path.display()));
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
         return fail(format!("cannot write {}", path.display()));
     }
     Ok(embedded)
@@ -429,7 +446,11 @@ fn read_fnda(raw: &[u8]) -> Result<(Value, Vec<(String, Vec<u8>)>, Vec<String>),
         if u16_at(head, 8) > 2 {
             return fail("this document was written by a newer FundaCAD");
         }
-        let (ta, tb, tl) = (u64_at(head, 16) as usize, u64_at(head, 24) as usize, u64_at(head, 32) as usize);
+        let (ta, tb, tl) = (
+            usize::try_from(u64_at(head, 16)).unwrap_or(usize::MAX),
+            usize::try_from(u64_at(head, 24)).unwrap_or(usize::MAX),
+            usize::try_from(u64_at(head, 32)).unwrap_or(usize::MAX),
+        );
         let crc = u32_at(head, 40);
         for off in [ta, tb] {
             if off.checked_add(tl).is_none_or(|end| end > raw.len()) {
@@ -499,7 +520,7 @@ fn read_fnda(raw: &[u8]) -> Result<(Value, Vec<(String, Vec<u8>)>, Vec<String>),
         data.truncate(r.stored);
         // A deflated section is hashed as it streams before it is kept, so one that fails its digest is never held.
         let body = if r.codec == 1 {
-            let streamed = hash_stream(flate2::read::DeflateDecoder::new(&data[..]).take(r.rawlen as u64 + 1));
+            let streamed = hash_stream(flate2_read::DeflateDecoder::new(&data[..]).take(r.rawlen as u64 + 1));
             if streamed != Some((r.digest.clone(), r.rawlen as u64)) {
                 return damaged();
             }
@@ -556,9 +577,9 @@ fn table_rows(table: &[u8]) -> Result<Vec<Row>, DocumentFileError> {
         }
         let name = String::from_utf8_lossy(&table[p..p + nl]).into_owned();
         p += nl;
-        let off = u64_at(table, p) as usize;
-        let stored = u64_at(table, p + 8) as usize;
-        let rawlen = u64_at(table, p + 16) as usize;
+        let off = usize::try_from(u64_at(table, p)).unwrap_or(usize::MAX);
+        let stored = usize::try_from(u64_at(table, p + 8)).unwrap_or(usize::MAX);
+        let rawlen = usize::try_from(u64_at(table, p + 16)).unwrap_or(usize::MAX);
         p += 24;
         let digest: String = table[p..p + 16].iter().map(|b| format!("{b:02x}")).collect();
         p += 16;
@@ -580,12 +601,12 @@ fn table_rows(table: &[u8]) -> Result<Vec<Row>, DocumentFileError> {
 
 fn inflate_raw(data: &[u8], rawlen: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(data).take(rawlen as u64 + 1).read_to_end(&mut out).ok()?;
+    flate2_read::DeflateDecoder::new(data).take(rawlen as u64 + 1).read_to_end(&mut out).ok()?;
     (out.len() == rawlen).then_some(out)
 }
 
 fn read_zip(path: &Path) -> Result<(Value, Vec<(String, Vec<u8>)>), DocumentFileError> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return fail(format!("No such file: {}", path.display()));
     };
     let Ok(mut z) = zip::ZipArchive::new(file) else {
@@ -689,7 +710,12 @@ fn cbor_item(b: &[u8], mut p: usize, depth: usize) -> Result<(Value, usize), Doc
     let (n, mut p) = cbor_len(b, p, ai)?;
     match major {
         0 => Ok((Value::from(n.unwrap_or(0)), p)),
-        1 => Ok((Value::from(-1i64 - n.unwrap_or(0) as i64), p)),
+        1 => {
+            let Ok(n) = i64::try_from(n.unwrap_or(0)) else {
+                return fail("a negative CBOR integer is too large to represent");
+            };
+            Ok((Value::from(-1i64 - n), p))
+        }
         2 | 3 => {
             let mut parts: Vec<u8> = Vec::new();
             match n {

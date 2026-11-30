@@ -5,8 +5,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use base64::engine as base64_engine;
 use base64::Engine as _;
+use flate2::read as flate2_read;
 use serde_json::{Map, Value};
+use std::env;
+use std::fmt as std_fmt;
+use std::fs;
+use std::sync;
+use std::time;
 
 /// The set the app's file pickers offer, under the names the engine's importer switches on.
 pub const IMPORT_FORMATS: &[&str] = &[
@@ -18,20 +25,20 @@ pub const IMPORT_FORMATS: &[&str] = &[
 /// and `path` has none.
 pub const MAX_INLINE_BYTES: usize = 64 * 1024 * 1024;
 
-static INLINE_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_INLINE_BYTES);
+static INLINE_CAP: sync::atomic::AtomicUsize = sync::atomic::AtomicUsize::new(MAX_INLINE_BYTES);
 
 pub fn max_inline_bytes() -> usize {
-    INLINE_CAP.load(std::sync::atomic::Ordering::Relaxed)
+    INLINE_CAP.load(sync::atomic::Ordering::Relaxed)
 }
 
 /// Above the engine's 400 MiB STEP cap so nothing the reader would take is refused here, and finite
 /// because a few hundred bytes of gzip can expand to a gigabyte of zeroes.
 pub const MAX_UNPACKED_BYTES: usize = 512 * 1024 * 1024;
 
-static UNPACKED_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_UNPACKED_BYTES);
+static UNPACKED_CAP: sync::atomic::AtomicUsize = sync::atomic::AtomicUsize::new(MAX_UNPACKED_BYTES);
 
 pub fn max_unpacked_bytes() -> usize {
-    UNPACKED_CAP.load(std::sync::atomic::Ordering::Relaxed)
+    UNPACKED_CAP.load(sync::atomic::Ordering::Relaxed)
 }
 
 /// Moves the two caps and returns the old ones, for a test that provokes the refusal
@@ -73,8 +80,8 @@ failure this tool exists to prevent.";
 #[derive(Debug, Clone)]
 pub struct UploadError(pub String);
 
-impl std::fmt::Display for UploadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl std_fmt::Display for UploadError {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -225,7 +232,7 @@ impl Upload {
         // tells us nothing, so if nobody has said, the file inside gets to.
         let told = args.get("format").and_then(Value::as_str).filter(|f| !f.is_empty());
         let told_format = told.is_some() || format_of(&inner).is_some();
-        let fmt = told.map(format_told_as).unwrap_or_else(|| import_format(&inner).to_string());
+        let fmt = told.map_or_else(|| import_format(&inner).to_string(), format_told_as);
         if !IMPORT_FORMATS.contains(&fmt.as_str()) {
             return fail(format!("Cannot import '{fmt}' files. Formats: {}.", IMPORT_FORMATS.join(", ")));
         }
@@ -233,8 +240,8 @@ impl Upload {
         let id = token_hex(3);
         // A directory of its own, so the name cannot collide with a concurrent
         // import and one removal is the whole clean-up.
-        let dir = std::env::temp_dir().join(format!("fundacad-import-{}", token_hex(8)));
-        if std::fs::create_dir_all(&dir).is_err() {
+        let dir = env::temp_dir().join(format!("fundacad-import-{}", token_hex(8)));
+        if fs::create_dir_all(&dir).is_err() {
             return fail("could not make a place to spool the file.");
         }
         // safe_filename never keeps a `~`, so no upload name can land on a scratch file.
@@ -257,7 +264,7 @@ impl Upload {
     }
 
     pub fn spooled(&self) -> usize {
-        std::fs::metadata(&self.spool).map_or(0, |m| m.len() as usize)
+        fs::metadata(&self.spool).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX))
     }
 
     /// Refuses by name and says which argument would have avoided it, since this is the one layer that knows both.
@@ -293,11 +300,8 @@ impl Upload {
         if self.spooled() + data.len() > max_inline_bytes() / 3 * 4 + 64 {
             return fail(too_large(self.spooled() * 3 / 4));
         }
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.spool)
-            .and_then(|mut fh| fh.write_all(&data));
+        let appended =
+            fs::OpenOptions::new().create(true).append(true).open(&self.spool).and_then(|mut fh| fh.write_all(&data));
         if appended.is_err() {
             return fail("the file could not be spooled to disk.");
         }
@@ -307,16 +311,18 @@ impl Upload {
     }
 
     pub fn drop_files(&self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 pub(crate) fn token_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     if getrandom::fill(&mut buf).is_err() {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let n = time::SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or_default());
         for (i, b) in buf.iter_mut().enumerate() {
-            *b = (n >> (i * 8)) as u8;
+            *b = n.to_le_bytes().get(i).copied().unwrap_or_default();
         }
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
@@ -324,10 +330,10 @@ pub(crate) fn token_hex(bytes: usize) -> String {
 
 /// Streamed a block at a time; the block is a multiple of 4, so each read is whole base64 groups.
 fn decode_spool(up: &Upload, out_path: &Path) -> Result<usize, UploadError> {
-    let Ok(mut src) = std::fs::File::open(&up.spool) else {
+    let Ok(mut src) = fs::File::open(&up.spool) else {
         return fail("content is empty.");
     };
-    let Ok(mut dst) = std::fs::File::create(out_path) else {
+    let Ok(mut dst) = fs::File::create(out_path) else {
         return fail("the file could not be written to disk.");
     };
     let mut total = 0usize;
@@ -347,7 +353,7 @@ fn decode_spool(up: &Upload, out_path: &Path) -> Result<usize, UploadError> {
         let data = if up.encoding == "text" {
             block[..filled].to_vec()
         } else {
-            match base64::engine::general_purpose::STANDARD.decode(&block[..filled]) {
+            match base64_engine::general_purpose::STANDARD.decode(&block[..filled]) {
                 Ok(d) => d,
                 Err(_) => {
                     return fail(
@@ -379,7 +385,7 @@ fn decode_spool(up: &Upload, out_path: &Path) -> Result<usize, UploadError> {
 /// has to be declared, while nothing we read begins 1f 8b.
 fn sniff_compression(path: &Path) -> Option<&'static str> {
     let mut head = [0u8; 2];
-    let mut fh = std::fs::File::open(path).ok()?;
+    let mut fh = fs::File::open(path).ok()?;
     fh.read_exact(&mut head).ok()?;
     (head == [0x1f, 0x8b]).then_some("gzip")
 }
@@ -408,13 +414,13 @@ fn copy_capped(src: &mut impl Read, dst: &mut impl Write, what: &str) -> Result<
 }
 
 fn gunzip(src_path: &Path, dst_path: &Path) -> Result<usize, UploadError> {
-    let Ok(src) = std::fs::File::open(src_path) else {
+    let Ok(src) = fs::File::open(src_path) else {
         return fail("the gzip data could not be read. If the file is not compressed, leave compression out.");
     };
-    let Ok(mut dst) = std::fs::File::create(dst_path) else {
+    let Ok(mut dst) = fs::File::create(dst_path) else {
         return fail("the file could not be written to disk.");
     };
-    let mut decoder = flate2::read::MultiGzDecoder::new(src);
+    let mut decoder = flate2_read::MultiGzDecoder::new(src);
     match copy_capped(&mut decoder, &mut dst, "the file") {
         Ok(n) => Ok(n),
         Err(e) if e.0.starts_with("the file could not be read") => fail(format!(
@@ -429,7 +435,7 @@ fn gunzip(src_path: &Path, dst_path: &Path) -> Result<usize, UploadError> {
 /// An archive holding several files is refused rather than guessed at, since importing the wrong one
 /// looks like success until the measurements are wrong.
 fn unzip_one(src_path: &Path, dst_path: &Path, fmt: &str, told_format: bool) -> Result<String, UploadError> {
-    let Ok(file) = std::fs::File::open(src_path) else {
+    let Ok(file) = fs::File::open(src_path) else {
         return fail("the zip archive could not be read. If the file is not compressed, leave compression out.");
     };
     let mut z = match zip::ZipArchive::new(file) {
@@ -476,17 +482,20 @@ fn unzip_one(src_path: &Path, dst_path: &Path, fmt: &str, told_format: bool) -> 
         want[0].clone()
     };
     let (index, name, declared) = chosen;
-    if declared as usize > max_unpacked_bytes() {
+    let Ok(declared_size) = usize::try_from(declared) else {
+        return fail(format!("{name} is too large to unpack on this platform. Pass path."));
+    };
+    if declared_size > max_unpacked_bytes() {
         return fail(format!(
             "{name} is {} unpacked, more than the {} an archive is read up to. Pass path.",
-            size_text(declared as usize),
+            size_text(declared_size),
             size_text(max_unpacked_bytes())
         ));
     }
     let Ok(mut entry) = z.by_index(index) else {
         return fail(format!("{name} could not be read out of the archive."));
     };
-    let Ok(mut dst) = std::fs::File::create(dst_path) else {
+    let Ok(mut dst) = fs::File::create(dst_path) else {
         return fail("the file could not be written to disk.");
     };
     let total = copy_capped(&mut entry, &mut dst, &name)?;
@@ -508,7 +517,7 @@ pub fn unpack(up: &mut Upload) -> Result<PathBuf, UploadError> {
     }
     let final_path = up.dir.join(&up.filename);
     let Some(compression) = compression else {
-        if std::fs::rename(&payload, &final_path).is_err() {
+        if fs::rename(&payload, &final_path).is_err() {
             return fail("the file could not be written to disk.");
         }
         return Ok(final_path);
@@ -525,6 +534,6 @@ pub fn unpack(up: &mut Upload) -> Result<PathBuf, UploadError> {
             }
         }
     }
-    let _ = std::fs::remove_file(&payload);
+    let _ = fs::remove_file(&payload);
     Ok(final_path)
 }

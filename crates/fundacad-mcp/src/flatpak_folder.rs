@@ -3,10 +3,14 @@
 use crate::link::{args, EngineLink};
 use crate::scope::{canonical, within};
 use serde_json::{json, Value};
+use std::env;
+use std::fs;
 use std::future::Future;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::time as tokio_time;
 
 pub const FOLDER_NAME: &str = "FundaCAD";
 
@@ -18,7 +22,7 @@ pub fn in_flatpak() -> bool {
 /// XDG_DOCUMENTS_DIR from a user-dirs.dirs text with $HOME expanded. None when it is unset, relative, or home
 /// itself, which the XDG spec reads as no such folder.
 pub fn documents_dir(user_dirs: &str, home: &Path) -> Option<PathBuf> {
-    let quoted = user_dirs.lines().map(str::trim).filter_map(|l| l.strip_prefix("XDG_DOCUMENTS_DIR=")).last()?;
+    let quoted = user_dirs.lines().map(str::trim).filter_map(|l| l.strip_prefix("XDG_DOCUMENTS_DIR=")).next_back()?;
     let quoted = quoted.trim().trim_matches('"');
     let (home_relative, raw) = match quoted.strip_prefix("$HOME") {
         Some(rest) => (true, rest),
@@ -67,12 +71,12 @@ impl Sandbox {
         if !in_flatpak() {
             return None;
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())?;
-        let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+        let home = env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())?;
+        let env_dir = |name: &str| env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
-        let user_dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).ok();
+        let user_dirs = fs::read_to_string(config.join("user-dirs.dirs")).ok();
         let primary = documents_folder(&home, user_dirs.as_deref());
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&home)
+        let mut found: Vec<PathBuf> = fs::read_dir(&home)
             .into_iter()
             .flatten()
             .flatten()
@@ -89,7 +93,7 @@ impl Sandbox {
 
     pub fn inside(&self, path: &Path) -> bool {
         let Some(target) = canonical(path) else { return false };
-        std::iter::once(&self.folder)
+        iter::once(&self.folder)
             .chain(&self.mounts)
             .filter(|p| p.is_absolute())
             .filter_map(|p| canonical(p))
@@ -232,7 +236,7 @@ impl EngineAsker {
     async fn wait(&self, id: &str, kind: AskKind) -> Result<Answer, String> {
         let deadline = Instant::now() + self.timeout;
         while Instant::now() < deadline {
-            tokio::time::sleep(self.poll).await;
+            tokio_time::sleep(self.poll).await;
             let Some(res) = self.call(args([("askId", json!(id))])).await? else {
                 return Ok(Answer::NoWindow);
             };

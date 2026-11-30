@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use num_traits::ToPrimitive;
 use serde_json::{json, Map, Number, Value};
 
 /// src/document/materials.ts STARTER_LIBRARY, in normal form: what a document without a library offers.
@@ -117,7 +118,7 @@ fn js_trim(s: &str) -> &str {
 /// A whole number is written without a fraction, as JSON.stringify writes it.
 pub fn num(x: f64) -> Value {
     if x.fract() == 0.0 && x.abs() < 9.0e15 {
-        Value::from(x as i64)
+        Value::from(x.to_i64().unwrap_or_default())
     } else {
         Number::from_f64(x).map_or(Value::Null, Value::Number)
     }

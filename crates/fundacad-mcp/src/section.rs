@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 
+use num_traits::ToPrimitive;
 use serde_json::Value;
 
 use crate::budget::{self, Page, Row};
 use crate::describe::g_format;
 use crate::mesh::MeshBody;
+use std::collections;
 
 /// The chord tolerance the section asks the engine to mesh at, in mm.
 pub const TOLERANCE: f64 = 0.01;
@@ -83,7 +85,9 @@ pub fn plane_of(args: &serde_json::Map<String, Value>) -> Result<Plane, String> 
     let n = vec3(nv).and_then(unit).ok_or("`normal` is a direction [x, y, z], not zero")?;
     // u along whichever world axis is least like the normal, made square to it.
     let pick = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    let u = unit(cross(cross(n, pick), n)).expect("pick is not parallel to n");
+    let Some(u) = unit(cross(cross(n, pick), n)) else {
+        return Err("the section normal is invalid".into());
+    };
     let v = cross(n, u);
     let r = |a: [f64; 3]| {
         format!("({}, {}, {})", g_format(round(a[0], 6)), g_format(round(a[1], 6)), g_format(round(a[2], 6)))
@@ -147,7 +151,18 @@ fn crossing(a: ([f64; 3], f64), b: ([f64; 3], f64)) -> [f64; 3] {
 }
 
 fn key(p: [f64; 2]) -> (i64, i64) {
-    ((p[0] * 1e5).round() as i64, (p[1] * 1e5).round() as i64)
+    let round_i64 = |value: f64| {
+        value.round().to_i64().unwrap_or_else(|| {
+            if value.is_nan() {
+                0
+            } else if value.is_sign_negative() {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        })
+    };
+    (round_i64(p[0] * 1e5), round_i64(p[1] * 1e5))
 }
 
 pub fn cut(body: &MeshBody, plane: &Plane) -> Cut {
@@ -243,7 +258,7 @@ fn cut_at(body: &MeshBody, plane: &Plane, shift: f64, tol: f64) -> (Cut, bool) {
     // An open chain is walked from its first segment, the one no other
     // segment leads into, so it comes out whole rather than in pieces. The
     // closed loops are what is left.
-    let ends: std::collections::HashSet<(i64, i64)> = segments.iter().map(|s| key(s.1)).collect();
+    let ends: collections::HashSet<(i64, i64)> = segments.iter().map(|s| key(s.1)).collect();
     let (heads, rest): (Vec<usize>, Vec<usize>) =
         (0..segments.len()).partition(|&i| !ends.contains(&key(segments[i].0)));
     for start in heads.into_iter().chain(rest) {
@@ -392,7 +407,8 @@ fn num4(x: f64) -> String {
         return g_format(x);
     }
     // Four significant figures however small: a thin wire's I is 1e-6 mm4.
-    let digits = (4 - x.abs().log10().floor() as i32 - 1).clamp(0, 300);
+    let exponent = x.abs().log10().floor().to_i32().unwrap_or(i32::MAX);
+    let digits = (4 - exponent - 1).clamp(0, 300);
     g_format(round(x, digits))
 }
 

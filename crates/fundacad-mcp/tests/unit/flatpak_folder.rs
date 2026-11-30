@@ -78,8 +78,8 @@ fn choose_folder_takes_the_one_folder_the_sandbox_shows_only_when_the_primary_is
     let other = PathBuf::from("/home/me/Dokumente/FundaCAD");
     let third = PathBuf::from("/home/me/Work/FundaCAD");
     assert_eq!(choose_folder(primary.clone(), &[]), primary);
-    assert_eq!(choose_folder(primary.clone(), &[primary.clone()]), primary);
-    assert_eq!(choose_folder(primary.clone(), &[other.clone()]), other);
+    assert_eq!(choose_folder(primary.clone(), std::slice::from_ref(&primary)), primary);
+    assert_eq!(choose_folder(primary.clone(), std::slice::from_ref(&other)), other);
     assert_eq!(choose_folder(primary.clone(), &[other.clone(), primary.clone()]), primary);
     assert_eq!(choose_folder(primary.clone(), &[other, third]), primary);
 }

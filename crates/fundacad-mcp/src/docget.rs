@@ -4,6 +4,8 @@
 use serde_json::{Map, Value};
 
 use crate::budget::{numbered, FOLD_FROM, ROWS};
+use serde_json::ser as serde_json_ser;
+use std::io;
 
 /// The most bodies one `bodyIds` range entry may stand for when `doc_set` spells it out.
 pub const MOST_IN_RANGE: u64 = 1_000_000;
@@ -185,8 +187,8 @@ pub fn lines(v: &Map<String, Value>) -> String {
 
 struct Spaced;
 
-impl serde_json::ser::Formatter for Spaced {
-    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+impl serde_json_ser::Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
         if first {
             Ok(())
         } else {
@@ -194,7 +196,7 @@ impl serde_json::ser::Formatter for Spaced {
         }
     }
 
-    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+    fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
         if first {
             Ok(())
         } else {
@@ -202,7 +204,7 @@ impl serde_json::ser::Formatter for Spaced {
         }
     }
 
-    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
         w.write_all(b": ")
     }
 }

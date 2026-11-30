@@ -123,7 +123,7 @@ fn the_fit_puts_everything_on_screen_with_a_margin() {
         let v: Vec<Vec3> = pts.iter().map(|p| r::to_view(*p, &basis)).collect();
         let (centre, scale) = r::fit_scale(&v, 400, 300, 0.06);
         for p in &v {
-            let s = r::project(*p, centre, scale, 400, 300);
+            let s = r::project(*p, r::Projection { centre, scale, width: 400, height: 300 });
             assert!(s[0] > 0.0 && s[0] < 400.0, "{name}: {s:?}");
             assert!(s[1] > 0.0 && s[1] < 300.0, "{name}: {s:?}");
         }
@@ -135,7 +135,7 @@ fn focus_frames_the_size_it_was_asked_for() {
     // A window `size` mm across on the shorter side, so a 1.5 mm thread on a
     // 200 mm part is actually visible.
     let big = box_mesh([200.0; 3], [0.0; 3], "b1");
-    let wide = draw(&[big.clone()], &request(200, 200, "front"));
+    let wide = draw(std::slice::from_ref(&big), &request(200, 200, "front"));
     let mut close_req = request(200, 200, "front");
     close_req.focus = json!({"at": [0, 0, 0], "size": 20});
     let close = draw(&[big], &close_req);
@@ -303,7 +303,7 @@ fn a_keep_word_that_is_not_a_side_is_refused() {
 fn clipping_a_triangle_keeps_the_right_area() {
     let (a, b, c) = ([0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
     let n = [1.0, 0.0, 0.0];
-    let parts = r::clip_triangle(a, b, c, n, 5.0);
+    let parts = r::clip_triangle([a, b, c], r::ClipPlane { normal: n, offset: 5.0 });
     let area: f64 = parts
         .iter()
         .map(|[p0, p1, p2]| {
@@ -315,8 +315,15 @@ fn clipping_a_triangle_keeps_the_right_area() {
         .sum();
     // the kept region is the triangle minus the corner beyond x = 5
     assert!((area - (50.0 - 12.5)).abs() < 1e-9, "{area}");
-    assert!(r::clip_triangle(a, b, c, n, -1.0).is_empty(), "nothing should survive a plane before it");
-    assert_eq!(r::clip_triangle(a, b, c, n, 50.0).len(), 1, "everything should survive a plane past it");
+    assert!(
+        r::clip_triangle([a, b, c], r::ClipPlane { normal: n, offset: -1.0 }).is_empty(),
+        "nothing should survive a plane before it"
+    );
+    assert_eq!(
+        r::clip_triangle([a, b, c], r::ClipPlane { normal: n, offset: 50.0 }).len(),
+        1,
+        "everything should survive a plane past it"
+    );
 }
 
 #[test]
@@ -401,7 +408,7 @@ fn painted_cube() -> Painted {
 #[test]
 fn one_colour_on_every_vertex_draws_what_the_flat_colour_draws() {
     let mesh = cube("b1");
-    let flat = draw(&[mesh.clone()], &request(160, 120, "iso"));
+    let flat = draw(std::slice::from_ref(&mesh), &request(160, 120, "iso"));
     let n = mesh.positions().len() / 3;
     let same_colour = Painted { mesh, colors: vec![r::BODY_COLORS[0]; n] };
     let blended = r::render(&[same_colour], &request(160, 120, "iso")).expect("drawn");

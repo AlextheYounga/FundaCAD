@@ -75,13 +75,18 @@ fn add_move(doc: &mut Doc, id: &str, turn: (f64, f64), shift: [f64; 3]) -> Resul
 
 /// The face each part goes down on, as `pick_face` chooses; `only` is the exported bodies, if not all.
 /// `printability {layFlat}` asks this too, so it checks what export would write.
+pub(crate) struct FaceSelection<'a> {
+    pub built: &'a [Value],
+    pub how: &'a Value,
+    pub only: Option<&'a [String]>,
+}
+
 pub(crate) async fn bed_faces(
     link: &EngineLink,
     doc: &Doc,
-    built: &[Value],
-    how: &Value,
-    only: Option<&[String]>,
+    selection: FaceSelection<'_>,
 ) -> Result<Vec<(String, Option<(i64, [f64; 3])>)>, String> {
+    let FaceSelection { built, how, only } = selection;
     let mut asked: Vec<(String, i64)> = Vec::new();
     match how {
         Value::Bool(true) => {}
@@ -114,18 +119,20 @@ pub(crate) async fn bed_faces(
 
 /// `how` is `true` or {body: face index}; `apart` is a separate export, where each part goes at the
 /// origin rather than beside the last. Returns a line saying what went down on what.
-pub async fn lay_flat(
-    link: &EngineLink,
-    doc: &mut Doc,
-    built: &[Value],
-    how: &Value,
-    only: Option<&[String]>,
-    apart: bool,
-) -> Result<String, String> {
+pub struct LayFlatOptions<'a> {
+    pub link: &'a EngineLink,
+    pub built: &'a [Value],
+    pub how: &'a Value,
+    pub only: Option<&'a [String]>,
+    pub apart: bool,
+}
+
+pub async fn lay_flat(doc: &mut Doc, options: LayFlatOptions<'_>) -> Result<String, String> {
+    let LayFlatOptions { link, built, how, only, apart } = options;
     let mut turns: Vec<(String, (f64, f64))> = Vec::new();
     let mut notes = Vec::new();
     let mut unflat = Vec::new();
-    for (id, face) in bed_faces(link, doc, built, how, only).await? {
+    for (id, face) in bed_faces(link, doc, FaceSelection { built, how, only }).await? {
         match face {
             Some((i, n)) => {
                 turns.push((id.clone(), face_down(n)));

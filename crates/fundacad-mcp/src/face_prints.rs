@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use crate::materials::num;
 use crate::materials_doc::{face_key, parse_face_key};
 use crate::mesh::MeshBody;
+use std::mem;
 
 const SAMPLES: usize = 12;
 const PLANE_ANG: f64 = 1e-4;
@@ -210,12 +211,20 @@ fn measure_face(body: &MeshBody, list: &[usize], faces: usize) -> FaceGeom {
 }
 
 fn measure(body: &MeshBody) -> BodyGeom {
-    let top = body.face_ids.iter().max().map_or(0, |f| *f as usize + 1);
-    let count = body.get("faceCount").and_then(Value::as_u64).map_or(top, |n| n as usize);
+    let top = body
+        .face_ids
+        .iter()
+        .filter_map(|face| usize::try_from(*face).ok())
+        .max()
+        .map_or(0, |face| face.saturating_add(1));
+    let count =
+        body.get("faceCount").and_then(Value::as_u64).map_or(top, |count| usize::try_from(count).unwrap_or(top));
     let mut lists = vec![Vec::new(); count];
     for (t, f) in body.face_ids.iter().enumerate() {
-        if let Some(list) = lists.get_mut(*f as usize) {
-            list.push(t);
+        if let Ok(face) = usize::try_from(*f) {
+            if let Some(list) = lists.get_mut(face) {
+                list.push(t);
+            }
         }
     }
     let faces: Vec<FaceGeom> = lists.iter().map(|list| measure_face(body, list, count)).collect();
@@ -409,14 +418,16 @@ fn locate<'a>(materials: &'a Map<String, Value>, prints: &Map<String, Value>, me
         for (i, r) in refs.iter().enumerate().filter(|(_, r)| r.body == id) {
             let mut mine = r.at.as_ref().map_or(vec![], |at| stay_put(at, &g));
             if mine.is_empty() {
-                mine = by_index(r.at.as_ref(), r.face as usize, &g);
+                if let Ok(face) = usize::try_from(r.face) {
+                    mine = by_index(r.at.as_ref(), face, &g);
+                }
             }
             claims.extend(mine.into_iter().map(|c| (i, c)));
         }
         claims.sort_by(|(_, a), (_, b)| a.rank.cmp(&b.rank).then(b.hits.cmp(&a.hits)));
         let mut taken = vec![false; g.faces.len()];
         for (i, c) in claims {
-            if !std::mem::replace(&mut taken[c.face], true) {
+            if !mem::replace(&mut taken[c.face], true) {
                 refs[i].on.push(c.face);
             }
         }
@@ -464,7 +475,7 @@ pub fn rekeyed(
     }
     for r in refs.iter_mut().filter(|r| !r.on.is_empty()) {
         r.on.sort_unstable();
-        let g = geoms.iter().find(|(id, _)| *id == r.body).map(|(_, g)| g).expect("a ref on a face has its body");
+        let Some(g) = geoms.iter().find(|(id, _)| *id == r.body).map(|(_, g)| g) else { continue };
         for f in &r.on {
             let key = face_key(r.body, *f as u64);
             out_materials.insert(key.clone(), r.material.clone());

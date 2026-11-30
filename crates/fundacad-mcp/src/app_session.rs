@@ -4,12 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::link;
 use serde_json::Value;
+use std::env;
+use std::fs;
+use std::sync;
+use tokio::time as tokio_time;
 
 /// From src-tauri/tauri.conf.json: Tauri derives the app data directory from it, so the two must agree.
 pub const APP_IDENTIFIER: &str = "dev.fundacad.app";
 
-static IDENTIFIER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static IDENTIFIER: sync::OnceLock<String> = sync::OnceLock::new();
 
 /// The app sets the identifier its build config carries, since the development build has its own
 /// (src-tauri/tauri.dev-product.conf.json). Before any directory is resolved; a later call is ignored.
@@ -46,19 +51,17 @@ pub struct AppSession {
 pub fn app_data_dir() -> PathBuf {
     let base = if cfg!(windows) {
         // FOLDERID_RoamingAppData. Tauri uses the roaming one, not Local.
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData").join("Roaming"))
+        env::var_os("APPDATA").map_or_else(|| home().join("AppData").join("Roaming"), PathBuf::from)
     } else if cfg!(target_os = "macos") {
         home().join("Library").join("Application Support")
     } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local").join("share"))
+        env::var_os("XDG_DATA_HOME").map_or_else(|| home().join(".local").join("share"), PathBuf::from)
     };
     base.join(app_identifier())
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")).map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 /// Its own function so a log line can name it: when nothing is found, APPDATA usually differed
@@ -67,7 +70,7 @@ pub fn session_file_path(path: Option<&Path>) -> PathBuf {
     if let Some(p) = path {
         return p.to_path_buf();
     }
-    if let Some(v) = std::env::var_os(SESSION_FILE_ENV) {
+    if let Some(v) = env::var_os(SESSION_FILE_ENV) {
         return PathBuf::from(v);
     }
     app_data_dir().join(SESSION_FILE)
@@ -76,7 +79,7 @@ pub fn session_file_path(path: Option<&Path>) -> PathBuf {
 /// Every failure is None and ordinary: no file, someone else's, or a half written one that lost the rename race.
 pub fn read_session_file(path: Option<&Path>) -> Option<AppSession> {
     let path = session_file_path(path);
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = fs::read_to_string(path).ok()?;
     let data: Value = serde_json::from_str(&text).ok()?;
     let port = data.get("port").and_then(Value::as_u64)?;
     if port == 0 || port > 65535 {
@@ -87,7 +90,7 @@ pub fn read_session_file(path: Option<&Path>) -> Option<AppSession> {
         return None;
     }
     Some(AppSession {
-        port: port as u16,
+        port: u16::try_from(port).ok()?,
         token: token.to_string(),
         pid: data.get("pid").and_then(Value::as_i64),
         build: None,
@@ -99,13 +102,13 @@ pub fn read_session_file(path: Option<&Path>) -> Option<AppSession> {
 /// proves it speaks this protocol. The reply, when it is one.
 pub async fn probe(info: &AppSession, timeout: Duration) -> Option<Value> {
     let call = async {
-        let mut ws = crate::link::Socket::connect(info.port, &info.token).await.ok()?;
+        let mut ws = link::Socket::connect(info.port, &info.token).await.ok()?;
         let reply = ws.request("probe", &serde_json::json!({"op": "ping"})).await.ok()?;
         let _ = ws.close().await;
         let result = reply.get("result")?;
         (result.get("pong") == Some(&Value::Bool(true))).then(|| result.clone())
     };
-    tokio::time::timeout(timeout, call).await.ok().flatten()
+    tokio_time::timeout(timeout, call).await.ok().flatten()
 }
 
 /// The file alone is never enough to act on and the probe alone has nowhere to dial.

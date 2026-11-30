@@ -38,12 +38,15 @@ pub mod ui;
 pub mod upload;
 pub mod write_target;
 
+use rmcp::transport as rmcp_transport;
+use tokio::runtime as tokio_runtime;
+
 /// For both the standalone binary and the desktop executable's `--mcp` mode.
 pub fn run_stdio() -> Result<(), ()> {
     if let Some(code) = shadow::run_from_copy() {
         return if code == 0 { Ok(()) } else { Err(()) };
     }
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
+    let runtime = tokio_runtime::Builder::new_current_thread().enable_all().build().map_err(|e| {
         server::log(&format!("[mcp] could not start the runtime: {e}"));
     })?;
     runtime.block_on(async {
@@ -56,7 +59,7 @@ pub fn run_stdio() -> Result<(), ()> {
                 return Err(());
             }
         };
-        let running = match service.clone().serve(rmcp::transport::stdio()).await {
+        let running = match service.clone().serve(rmcp_transport::stdio()).await {
             Ok(running) => running,
             Err(e) => {
                 server::log(&format!("[mcp] the stdio transport failed: {e}"));

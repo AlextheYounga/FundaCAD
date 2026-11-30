@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::describe;
 use crate::model::{self, Doc};
 
 /// The arguments each op takes beside `op`. Anything else is refused by name, as on the single tools.
@@ -128,8 +129,9 @@ pub fn apply(doc: &mut Doc, entry: &Value, notes: &mut Vec<String>) -> Result<Do
                 })
                 .unwrap_or_else(|| "mm".into());
             let comment = entry.get("comment").and_then(Value::as_str);
-            let d = model::set_parameter(doc, &name, expr, &unit, comment).map_err(doc_err)?;
-            let value = crate::describe::g_format(d.get("value").and_then(Value::as_f64).unwrap_or(0.0));
+            let d = model::set_parameter(doc, &name, expr, model::ParameterOptions { unit: &unit, comment: comment })
+                .map_err(doc_err)?;
+            let value = describe::g_format(d.get("value").and_then(Value::as_f64).unwrap_or(0.0));
             Ok(Done::Param(name, format!("{value} {unit}")))
         }
         "param_remove" => {
@@ -152,7 +154,7 @@ pub fn summary(done: &[Done]) -> String {
         match d {
             Done::Added(id, kind) => added.push(format!("{id} ({kind})")),
             Done::Updated(id, keys) => {
-                updated.push(if keys.is_empty() { id.clone() } else { format!("{id} ({})", keys.join(", ")) })
+                updated.push(if keys.is_empty() { id.clone() } else { format!("{id} ({})", keys.join(", ")) });
             }
             Done::Replaced(id) => updated.push(format!("{id} (replaced)")),
             Done::Removed(id, kind) => removed.push(format!("{id} ({kind})")),

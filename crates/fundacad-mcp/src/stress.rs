@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use num_traits::ToPrimitive;
 use serde_json::{json, Map, Value};
 
 use crate::describe::g_format;
@@ -282,7 +283,10 @@ pub fn request_of(args: &Map<String, Value>) -> Result<Request, String> {
     if let Some(v) = args.get("maxElements").filter(|v| !v.is_null()) {
         match finite(v) {
             Some(n) if n >= 1.0 && n.fract() == 0.0 => {
-                payload.insert("maxElements".into(), json!(n as u64));
+                let Some(n) = n.to_u64() else {
+                    return Err(format!("`maxElements` is too large to represent, got {v}"));
+                };
+                payload.insert("maxElements".into(), json!(n));
             }
             _ => return Err(format!("`maxElements` is a whole number of elements above 0, got {v}")),
         }
@@ -325,7 +329,8 @@ fn sig(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
         return g_format(v);
     }
-    let k = 10f64.powi(3 - v.abs().log10().floor() as i32);
+    let exponent = v.abs().log10().floor().to_i32().unwrap_or(i32::MAX);
+    let k = 10f64.powi(3 - exponent);
     g_format((v * k).round() / k)
 }
 
@@ -471,14 +476,14 @@ pub fn surface_of(r: &Value) -> Option<Surface> {
     let s = r.get("surface")?;
     let positions = numbers(s.get("positions"));
     let vertices = positions.len() / 3;
-    let indices: Vec<usize> = numbers(s.get("indices")).into_iter().map(|i| i as usize).collect();
+    let indices: Vec<usize> = numbers(s.get("indices")).into_iter().map(|i| i.to_usize()).collect::<Option<_>>()?;
     let face_ids = numbers(s.get("faceIds"));
     let values = numbers(s.get("vonMises"));
     if vertices == 0 || indices.len() < 3 || values.len() != vertices || indices.iter().any(|&i| i >= vertices) {
         return None;
     }
-    let low = values.iter().cloned().fold(f64::INFINITY, f64::min);
-    let high = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let low = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span = high - low;
     let colors = values.iter().map(|&v| stress_color(if span > 0.0 { (v - low) / span } else { 0.0 })).collect();
 

@@ -1,7 +1,10 @@
 //! Long replies on a token budget: rows that read the same once their ids are set aside fold into one, and a
 //! long list shows one page of itself with the line that asks for the rest. Every row stays reachable.
 
+use num_traits::ToPrimitive;
 use serde_json::{Map, Value};
+use std::cmp;
+use std::collections;
 
 /// A list longer than this folds its alike rows; a short one reads as it always did.
 pub const FOLD_FROM: usize = 10;
@@ -32,7 +35,7 @@ impl Page {
                 Some(v) => v
                     .as_f64()
                     .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-                    .map(|n| Some(n as usize))
+                    .and_then(|n| n.to_usize().map(Some))
                     .ok_or_else(|| format!("`{k}` is a whole number, 0 or more, got {v}")),
             }
         };
@@ -86,7 +89,7 @@ impl Row {
 }
 
 /// Ids in the order a person counts them: body2 before body10.
-pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn natural(a: &str, b: &str) -> cmp::Ordering {
     match (numbered(a), numbered(b)) {
         (Some((ha, na)), Some((hb, nb))) if ha == hb => na.cmp(&nb),
         _ => a.cmp(b),
@@ -116,7 +119,7 @@ pub fn fold_capped(rows: Vec<Row>, cap: usize, more: &str) -> Vec<String> {
         return rows.into_iter().map(|r| r.text).collect();
     }
     let mut groups: Vec<(Row, Vec<Row>)> = Vec::new();
-    let mut at: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut at: collections::HashMap<(String, String), usize> = collections::HashMap::new();
     for r in rows {
         let key = (r.same.clone(), stem(&r.name).to_string());
         match at.get(&key) {

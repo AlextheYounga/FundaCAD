@@ -101,7 +101,7 @@ fn the_report_names_the_peaks_the_balance_and_the_warnings() {
     assert!(text.ends_with("warnings:\n- printed parts are weaker across their layers"), "{text}");
     assert!(!text.contains("passes"), "{text}");
 
-    let mut refined = r.clone();
+    let mut refined = r;
     refined["mesh"] = json!({"nodes": 2900, "elements": 1700, "size": 2.5, "finest": 0.64, "minDihedral": 9.4,
         "passes": [{"elements": 600, "maxVonMises": 55.1}, {"elements": 1700, "maxVonMises": 61.23456}]});
     let text = report(&refined, &["fixed".to_string()]);

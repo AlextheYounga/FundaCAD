@@ -1,6 +1,7 @@
 //! An `inspect` report as a summary an agent can afford, since the whole reply is a few hundred
 //! kilobytes of exact numbers. Every line here is derived, the engine does the measuring.
 
+use crate::budget;
 use serde_json::Value;
 
 /// Python's `f"{round(x, places):g}"`: the shorter of fixed and exponential, no trailing zeros.
@@ -54,7 +55,7 @@ pub fn surface_census(body: &Value) -> Vec<(String, usize)> {
     if let Some(Value::Array(rows)) = body.get("surfaces") {
         return rows
             .iter()
-            .filter_map(|r| Some((r.get(0)?.as_str()?.to_string(), r.get(1)?.as_u64()? as usize)))
+            .filter_map(|r| Some((r.get(0)?.as_str()?.to_string(), usize::try_from(r.get(1)?.as_u64()?).ok()?)))
             .collect();
     }
     let mut counts: Vec<(String, usize)> = Vec::new();
@@ -211,7 +212,7 @@ pub const NO_BODIES: &str = "No bodies. The document built nothing.";
 
 /// One row per body, its warnings and with `detail` its faces and edges on the lines under it, and the
 /// report's error lines.
-pub fn rows(report: &Value, detail: bool) -> (Vec<crate::budget::Row>, Vec<String>) {
+pub fn rows(report: &Value, detail: bool) -> (Vec<budget::Row>, Vec<String>) {
     let mut rows = Vec::new();
     for b in list_of(report, "bodies") {
         let mut lines = vec![body_line(b)];
@@ -224,7 +225,7 @@ pub fn rows(report: &Value, detail: bool) -> (Vec<crate::budget::Row>, Vec<Strin
             lines.push("  edges:".into());
             lines.extend(list_of(b, "edges").iter().map(edge_line));
         }
-        rows.push(crate::budget::Row::of_line(s(b, "id"), s(b, "name"), lines.join("\n")));
+        rows.push(budget::Row::of_line(s(b, "id"), s(b, "name"), lines.join("\n")));
     }
     let mut errors = Vec::new();
     for e in list_of(report, "errors") {

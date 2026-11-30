@@ -1,5 +1,8 @@
 //! What a tool that writes a file is allowed to write over.
 
+use crate::app_session;
+use crate::scope;
+use std::fs;
 use std::io::Read;
 use std::path::Path;
 
@@ -18,7 +21,7 @@ pub fn extension_refusal(path: &Path, exts: &[&str], what: &str) -> Option<Strin
         let ending = exts.first().map_or(String::new(), |e| format!(" Give a path ending in .{e}."));
         return Some(format!("{} is refused: {what} writes only {listed} files.{ending}", path.display()));
     }
-    let target = crate::scope::canonical(path)?;
+    let target = scope::canonical(path)?;
     if !fits(&target, exts) {
         return Some(format!(
             "{} is refused: it leads to {}, and {what} writes only {listed} files.",
@@ -31,9 +34,9 @@ pub fn extension_refusal(path: &Path, exts: &[&str], what: &str) -> Option<Strin
 
 /// The app offers every .funda in its recovery folder back at launch, so only the app writes there.
 pub fn recovery_refusal(path: &Path) -> Option<String> {
-    let recovery = crate::scope::canonical(&crate::app_session::app_data_dir().join("recovery"))?;
-    let target = crate::scope::canonical(path)?;
-    crate::scope::within(&target, &recovery).then(|| {
+    let recovery = scope::canonical(&app_session::app_data_dir().join("recovery"))?;
+    let target = scope::canonical(path)?;
+    scope::within(&target, &recovery).then(|| {
         format!(
             "{} is refused: the app's recovery folder holds the snapshots FundaCAD writes itself. Save to a \
              folder of your own, such as one under Documents.",
@@ -96,9 +99,9 @@ pub fn looks_like(exts: &[&str], head: &[u8], len: u64) -> bool {
 /// None when nothing but a folder or an empty file is at `path`, or a file that already is of the kind `exts`
 /// names, else the refusal. A file that cannot be read is refused, since what it holds is unknown.
 pub fn overwrite_refusal(path: &Path, exts: &[&str], what: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() > 0)?;
+    let meta = fs::metadata(path).ok().filter(|m| m.is_file() && m.len() > 0)?;
     let mut head = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(SNIFF).read_to_end(&mut head));
+    let read = fs::File::open(path).and_then(|f| f.take(SNIFF).read_to_end(&mut head));
     if read.is_ok() && looks_like(exts, &head, meta.len()) {
         return None;
     }

@@ -4,6 +4,7 @@
 use rmcp::model::JsonObject;
 use serde_json::{json, Map, Value};
 
+use crate::clash;
 use crate::describe::fmt;
 
 /// The engine payload for the tool's arguments, without the document.
@@ -168,7 +169,7 @@ pub fn report(r: &Value) -> String {
         }
         lines.push(line);
     }
-    let failed = crate::clash::failures(r);
+    let failed = clash::failures(r);
     if !failed.is_empty() {
         lines.push("Some features failed, so this measured what did build:".into());
         lines.extend(failed);

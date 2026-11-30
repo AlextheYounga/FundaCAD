@@ -1,10 +1,12 @@
 //! `interference`, once or at every step of a parameter. The engine does the geometry; this is the sweep's
 //! arithmetic and a line per pair and per step, dropping the overlap meshes the op returns for the app.
 
+use num_traits::ToPrimitive;
 use serde_json::Value;
 
 use crate::budget::{self, Page};
 use crate::describe::g_format;
+use std::collections;
 
 fn alike(full: bool) -> &'static str {
     if full {
@@ -64,14 +66,20 @@ pub fn sweep_of(v: &Value) -> Result<Sweep, String> {
                 if n < 2.0 || n.fract() != 0.0 {
                     return Err("`steps` counts the values, both ends included, so it is a whole number from 2".into());
                 }
-                n as usize
+                let Some(n) = n.to_usize() else {
+                    return Err("`steps` is too large for this platform".into());
+                };
+                n
             }
             (None, Some(s)) => {
                 let s = number(Some(s), "step")?.abs();
                 if s == 0.0 {
                     return Err("`step` cannot be 0".into());
                 }
-                ((to - from).abs() / s + 1e-9).floor() as usize + 1
+                let Some(steps) = ((to - from).abs() / s + 1e-9).floor().to_usize() else {
+                    return Err("the step interval is too small to represent this sweep".into());
+                };
+                steps.saturating_add(1)
             }
             (None, None) => return Err("the sweep needs `steps` (how many values) or `step` (how far apart)".into()),
         };
@@ -229,7 +237,7 @@ fn fold_pairs(rows: Vec<PairRow>) -> Vec<String> {
         return rows.into_iter().map(|r| r.text).collect();
     }
     let mut groups: Vec<(PairRow, Vec<PairRow>)> = Vec::new();
-    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut at: collections::HashMap<String, usize> = collections::HashMap::new();
     for r in rows {
         match at.get(&r.same) {
             Some(&i) => groups[i].1.push(r),
@@ -344,9 +352,16 @@ pub struct Step {
     pub reply: Result<Value, String>,
 }
 
+pub struct SweepRequest<'a> {
+    pub param: &'a str,
+    pub unit: &'a str,
+    pub clearance: f64,
+    pub asked: &'a [String],
+}
+
 /// `asked` is the `bodies` filter; a step where one of them was not built says so on its line.
-pub fn sweep_report(param: &str, unit: &str, steps: &[Step], clearance: f64, asked: &[String]) -> String {
-    sweep_paged(param, unit, steps, clearance, asked, Page { offset: 0, limit: budget::FOLD_FROM }, false)
+pub fn sweep_report(request: SweepRequest<'_>, steps: &[Step]) -> String {
+    sweep_paged(request, steps, Page { offset: 0, limit: budget::FOLD_FROM }, false)
 }
 
 /// One step's clashing pairs: a long list sums first and goes largest first unless `full`, and shows `page` of
@@ -378,15 +393,8 @@ fn step_pairs(pairs: &[Value], page: Page, full: bool) -> (String, bool) {
 }
 
 /// As `sweep_report`, each step's pairs cut to `page`, and every pair in the engine's order when `full`.
-pub fn sweep_paged(
-    param: &str,
-    unit: &str,
-    steps: &[Step],
-    clearance: f64,
-    asked: &[String],
-    page: Page,
-    full: bool,
-) -> String {
+pub fn sweep_paged(request: SweepRequest<'_>, steps: &[Step], page: Page, full: bool) -> String {
+    let SweepRequest { param, unit, clearance, asked } = request;
     let at = |v: f64| format!("{param} = {}", g_format(v));
     let mut left_out = false;
     let mut lines = Vec::new();

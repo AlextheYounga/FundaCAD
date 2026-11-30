@@ -7,12 +7,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::link;
+use crate::server;
+use std::env;
+use std::fs;
+use std::io;
+use std::process;
+use std::time;
 
 /// Set on the copy so it runs the server instead of copying itself again.
 const RUNNING_COPY: &str = "FUNDACAD_MCP_SHADOW_OF";
 
 fn enabled() -> bool {
-    if std::env::var_os(RUNNING_COPY).is_some() {
+    if env::var_os(RUNNING_COPY).is_some() {
         return false;
     }
     match link::appenv("MCP_SHADOW").as_deref().map(str::trim) {
@@ -24,24 +30,25 @@ fn enabled() -> bool {
 
 /// The original executable when this process is the copy.
 pub fn original_exe() -> Option<PathBuf> {
-    std::env::var_os(RUNNING_COPY).map(PathBuf::from)
+    env::var_os(RUNNING_COPY).map(PathBuf::from)
 }
 
 fn shadow_dir() -> PathBuf {
-    std::env::temp_dir().join("fundacad-mcp-shadow")
+    env::temp_dir().join("fundacad-mcp-shadow")
 }
 
 /// A folder of this account's own, not a link to one, so no other account can have put files in it first.
 pub fn own_folder(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && owned_by_this_account(dir)
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && owned_by_this_account(dir)
 }
 
 /// Owned by this process's effective user and writable by no one else.
 #[cfg(unix)]
 fn owned_by_this_account(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` takes no pointers and has no preconditions.
     let me = unsafe { libc::geteuid() };
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.uid() == me && m.mode() & 0o022 == 0)
+    fs::symlink_metadata(dir).is_ok_and(|m| m.uid() == me && m.mode() & 0o022 == 0)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -97,8 +104,8 @@ fn owned_by_this_account(dir: &Path) -> bool {
 
 /// Opened so that, while it is held, nobody can write, move or delete the file, and the bytes compared
 /// are the bytes that run.
-fn held(path: &Path) -> std::io::Result<File> {
-    let mut o = std::fs::OpenOptions::new();
+fn held(path: &Path) -> io::Result<File> {
+    let mut o = fs::OpenOptions::new();
     o.read(true);
     #[cfg(windows)]
     {
@@ -111,14 +118,14 @@ fn held(path: &Path) -> std::io::Result<File> {
 
 /// The umask would leave the folder group writable on most Linux desktops, which own_folder refuses.
 #[cfg(unix)]
-fn make_private_folder(dir: &Path) -> std::io::Result<()> {
+fn make_private_folder(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 #[cfg(not(unix))]
-fn make_private_folder(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
+fn make_private_folder(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 /// The copy, held, when it has the executable's bytes.
@@ -130,16 +137,15 @@ fn held_copy(exe: &Path, copy: &Path) -> Option<File> {
 
 /// Named by size and modified time, so a rebuilt binary gets a fresh copy, and an unchanged one is reused
 /// only while its bytes still match the executable. The handle keeps the copy as it is while held.
-fn copy_of(exe: &Path) -> std::io::Result<(PathBuf, File)> {
-    let meta = std::fs::metadata(exe)?;
-    let stamp =
-        meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
+fn copy_of(exe: &Path) -> io::Result<(PathBuf, File)> {
+    let meta = fs::metadata(exe)?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("fundacad");
     let ext = exe.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
     let dir = shadow_dir();
     make_private_folder(&dir)?;
     if !own_folder(&dir) {
-        return Err(std::io::Error::other(format!("{} is a link or another account's folder", dir.display())));
+        return Err(io::Error::other(format!("{} is a link or another account's folder", dir.display())));
     }
     let name = format!("{stem}-{}-{stamp}{ext}", meta.len());
     let dest = dir.join(&name);
@@ -148,14 +154,14 @@ fn copy_of(exe: &Path) -> std::io::Result<(PathBuf, File)> {
     }
     // Written beside and renamed into place, so a second server starting at
     // the same moment never runs a half-written copy.
-    let partial = dir.join(format!("{name}.{}.partial", std::process::id()));
-    std::fs::copy(exe, &partial)?;
-    if std::fs::rename(&partial, &dest).is_err() {
-        let _ = std::fs::remove_file(&partial);
+    let partial = dir.join(format!("{name}.{}.partial", process::id()));
+    fs::copy(exe, &partial)?;
+    if fs::rename(&partial, &dest).is_err() {
+        let _ = fs::remove_file(&partial);
     }
     match held_copy(exe, &dest) {
         Some(kept) => Ok((dest, kept)),
-        None => Err(std::io::Error::other("the copy could not be put in place")),
+        None => Err(io::Error::other("the copy could not be put in place")),
     }
 }
 
@@ -166,10 +172,7 @@ fn same_bytes(ra: &mut File, rb: &mut File) -> bool {
     }
     let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
     loop {
-        let n = match ra.read(&mut ba) {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
+        let Ok(n) = ra.read(&mut ba) else { return false };
         if n == 0 {
             return rb.read(&mut bb[..1]).is_ok_and(|m| m == 0);
         }
@@ -181,7 +184,7 @@ fn same_bytes(ra: &mut File, rb: &mut File) -> bool {
 
 /// A copy still running is locked and stays, which is what should happen to it.
 fn sweep(stem: &str, keep: &[&Path]) {
-    let Ok(entries) = std::fs::read_dir(shadow_dir()) else { return };
+    let Ok(entries) = fs::read_dir(shadow_dir()) else { return };
     for e in entries.flatten() {
         let p = e.path();
         let ours = p
@@ -194,7 +197,7 @@ fn sweep(stem: &str, keep: &[&Path]) {
                 parts.len() == 2 && parts.iter().all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
             });
         if ours && !keep.contains(&p.as_path()) {
-            let _ = std::fs::remove_file(&p);
+            let _ = fs::remove_file(&p);
         }
     }
 }
@@ -230,16 +233,16 @@ pub fn run_from_copy() -> Option<i32> {
     if !enabled() {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = env::current_exe().ok()?;
     let (copy, kept) = match copy_of(&exe) {
         Ok(c) => c,
         Err(e) => {
-            crate::server::log(&format!("[mcp] running in place, no copy of the executable: {e}"));
+            server::log(&format!("[mcp] running in place, no copy of the executable: {e}"));
             return None;
         }
     };
     let mut cmd = Command::new(&copy);
-    cmd.args(std::env::args_os().skip(1)).env(RUNNING_COPY, &exe);
+    cmd.args(env::args_os().skip(1)).env(RUNNING_COPY, &exe);
     let mut keep = vec![copy.clone()];
     // Held until the copy exits, which is as long as it may start the engine.
     let mut held_files = vec![kept];
@@ -253,7 +256,7 @@ pub fn run_from_copy() -> Option<i32> {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            crate::server::log(&format!("[mcp] running in place, the copy would not start: {e}"));
+            server::log(&format!("[mcp] running in place, the copy would not start: {e}"));
             return None;
         }
     };

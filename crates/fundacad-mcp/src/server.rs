@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{collections, env, fs, future, io, iter, mem, process, slice, sync};
 
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject,
     ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ServerCapabilities, ServerConfig,
+    Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
@@ -23,17 +26,23 @@ use crate::describe;
 use crate::docfile;
 use crate::docget;
 use crate::flatpak_folder::{reach, AskKind, EngineAsker, PathAsk, Sandbox};
-use crate::link::{args as call_args, EngineLink, Mode};
 use crate::live::{LiveError, LiveLink};
 use crate::materials_doc;
 use crate::mesh::MeshBody;
 use crate::model::{self, Doc};
 use crate::render::{self, ViewRequest};
 use crate::schema;
-use crate::scope::PathScope;
-use crate::tools::EXPORT_FORMATS;
 use crate::upload::{self, Upload, ASK_FOR_A_PATH, IMPORT_FORMATS, PIECES_WORTH_IT};
 use crate::write_target;
+use crate::{
+    app_session, blobs, clash, edits, face_prints, guide, layflat, link, looseends, measure, png, printrep, scope,
+    section, shortcuts, sketchmerge, stage, stress, tools, ui,
+};
+use fundacad_core::body_ids;
+use link::{args as call_args, EngineLink, Mode};
+use num_traits::ToPrimitive;
+use scope::PathScope;
+use tools::EXPORT_FORMATS;
 
 /// Renders go back inline, so their size costs context: 640x480 is about 25 kB of PNG on a typical part.
 pub const MAX_IMAGE_PX: i64 = 1600;
@@ -230,10 +239,10 @@ fn edit_note(name: &str, args: &JsonObject) -> String {
 fn shape_print(b: &MeshBody) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut points: Vec<[i64; 3]> =
-        b.positions.chunks_exact(3).map(|p| [0, 1, 2].map(|k| ((p[k] as f64) * 1000.0).round() as i64)).collect();
+        b.positions.chunks_exact(3).map(|p| [0, 1, 2].map(|k| rounded_position_microns(p[k]))).collect();
     points.sort_unstable();
     points.dedup();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = collections::hash_map::DefaultHasher::new();
     points.hash(&mut h);
     h.finish()
 }
@@ -342,19 +351,32 @@ impl State {
     }
 }
 
+fn rounded_position_microns(position_mm: f32) -> i64 {
+    let value = (f64::from(position_mm) * 1000.0).round();
+    value.to_i64().unwrap_or_else(|| {
+        if value.is_nan() {
+            0
+        } else if value.is_sign_negative() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
+}
+
 /// The MCP server: one document, one engine, and the tools between them.
 #[derive(Clone)]
 pub struct FundaCad {
     state: Arc<Mutex<State>>,
     /// Built once. `tool_router()` constructs the whole table every call, and
     /// `call_tool` consults it three times.
-    router: Arc<rmcp::handler::server::router::tool::ToolRouter<FundaCad>>,
+    router: Arc<ToolRouter<FundaCad>>,
     /// One tool at a time: the engine serialises heavy work anyway, and it makes the live pull,
     /// the tool and the push one atomic edit.
     turn: Arc<Mutex<()>>,
-    pub(crate) ui: Arc<Mutex<Option<crate::ui::UiBridge>>>,
+    pub(crate) ui: Arc<Mutex<Option<ui::UiBridge>>>,
     /// The user's guide Stop presses already reported, so each is said once.
-    pub(crate) guide_stops: Arc<std::sync::atomic::AtomicI64>,
+    pub(crate) guide_stops: Arc<sync::atomic::AtomicI64>,
     scope: Arc<PathScope>,
     /// Some in the Flatpak, where an assistant reaches one folder and asks the user for any other path.
     sandbox: Option<Arc<Sandbox>>,
@@ -381,8 +403,8 @@ impl FundaCad {
             turn: Arc::new(Mutex::new(())),
             router: Arc::new(Self::base_router()),
             ui: Arc::new(Mutex::new(None)),
-            guide_stops: Arc::new(std::sync::atomic::AtomicI64::new(crate::guide::UNSEEN)),
-            scope: Arc::new(PathScope::for_server(std::env::args_os()).0),
+            guide_stops: Arc::new(sync::atomic::AtomicI64::new(guide::UNSEEN)),
+            scope: Arc::new(PathScope::for_server(env::args_os()).0),
             sandbox: Sandbox::detect().map(Arc::new),
         }
     }
@@ -394,7 +416,7 @@ impl FundaCad {
     }
 
     /// Every mode's tools. Guide mode is listed everywhere and says why where it cannot work.
-    fn base_router() -> rmcp::handler::server::router::tool::ToolRouter<FundaCad> {
+    fn base_router() -> ToolRouter<FundaCad> {
         let mut router = Self::tool_router();
         router.merge(Self::guide_router());
         router
@@ -449,7 +471,7 @@ impl FundaCad {
     pub async fn attach(mode: Mode) -> Result<FundaCad, String> {
         let (link, app) = EngineLink::for_mode(mode, log).await?;
         let mut server = FundaCad::with_link(link);
-        let (scope, refused) = PathScope::for_server(std::env::args_os());
+        let (scope, refused) = PathScope::for_server(env::args_os());
         for line in refused {
             log(&format!("[mcp] {line}"));
         }
@@ -458,7 +480,7 @@ impl FundaCad {
             log(&format!(
                 "[mcp] files are reached in {} and the open document's folder; more with --allow-path or {}",
                 folders.join(", "),
-                crate::scope::ALLOW_ENV
+                scope::ALLOW_ENV
             ));
         } else {
             log("[mcp] files are reached in any plain folder except home itself, drive roots and hidden folders; --allow-path keeps to given folders");
@@ -543,7 +565,7 @@ impl FundaCad {
         }
     }
 
-    pub fn tools(&self) -> Vec<rmcp::model::Tool> {
+    pub fn tools(&self) -> Vec<Tool> {
         self.router.list_all()
     }
 
@@ -562,7 +584,7 @@ impl FundaCad {
                 return;
             }
         }
-        if crate::link::mode_from_env() == Mode::Standalone {
+        if link::mode_from_env() == Mode::Standalone {
             return; // configured to stay private, so do not go looking
         }
         {
@@ -573,7 +595,7 @@ impl FundaCad {
             st.probed_at = Some(Instant::now());
         }
 
-        let Some(app) = crate::app_session::find_running_app(None, crate::app_session::PROBE_TIMEOUT).await else {
+        let Some(app) = app_session::find_running_app(None, app_session::PROBE_TIMEOUT).await else {
             return;
         };
         self.state.lock().await.app_build = app.build.clone();
@@ -597,7 +619,7 @@ impl FundaCad {
         ));
         let old = {
             let mut st = self.state.lock().await;
-            let old = std::mem::replace(&mut st.link, link);
+            let old = mem::replace(&mut st.link, link);
             st.live = Some(live);
             st.doc = doc.unwrap_or_else(model::new_document);
             model::fill_defaults(&mut st.doc);
@@ -615,7 +637,7 @@ impl FundaCad {
         log(&format!("[mcp] lost FundaCAD's engine ({why}), working on a private copy until it is back"));
         let lost = {
             let mut st = self.state.lock().await;
-            let lost = std::mem::replace(&mut st.link, Arc::new(EngineLink::private()));
+            let lost = mem::replace(&mut st.link, Arc::new(EngineLink::private()));
             st.live = None;
             st.probed_at = None;
             st.invalidate();
@@ -634,7 +656,7 @@ impl FundaCad {
             }
             (st.link.clone(), st.app_build.clone()?)
         };
-        crate::link::build_mismatch(&app, &link.build().await?)
+        link::build_mismatch(&app, &link.build().await?)
     }
 
     async fn engine_link(&self) -> Arc<EngineLink> {
@@ -647,7 +669,7 @@ impl FundaCad {
         &self,
         name: &str,
         args: &JsonObject,
-        run: impl std::future::Future<Output = Result<CallToolResponse, McpError>>,
+        run: impl future::Future<Output = Result<CallToolResponse, McpError>>,
     ) -> Result<Result<CallToolResponse, McpError>, LiveError> {
         let link = self.engine_link().await;
         let before = {
@@ -688,7 +710,9 @@ impl FundaCad {
         }
         let pushed = {
             let mut st = self.state.lock().await;
-            let live = st.live.as_mut().expect("live checked above");
+            let Some(live) = st.live.as_mut() else {
+                return Err(LiveError::NoAppOpen("no live session".into()));
+            };
             let replaces = matches!(name, "doc_new" | "doc_open" | "doc_set");
             let edit = matches!(name, "material_set" | "material_remove" | "material_assign")
                 .then(|| materials_doc::live_edit(&before, &document));
@@ -744,7 +768,7 @@ fn doc_error(e: model::DocumentError) -> CallToolResult {
     failure(format!("DocumentError: {e}"))
 }
 
-fn engine_gone(e: &std::io::Error) -> CallToolResult {
+fn engine_gone(e: &io::Error) -> CallToolResult {
     failure(format!("the geometry engine could not be reached: {e}"))
 }
 
@@ -753,7 +777,7 @@ impl FundaCad {
     #[tool(
         name = "schema",
         description = "The document schema: every feature type, its fields, an example and the traps. Call it with no argument for the overview and the working order, or with a type name for that type's detail. READ THIS FIRST.",
-        input_schema = crate::tools::schema_tool(),
+        input_schema = tools::schema_tool(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_schema(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -763,7 +787,7 @@ impl FundaCad {
     #[tool(
         name = "doc_new",
         description = "Start an empty document, discarding the current one.",
-        input_schema = crate::tools::doc_new(),
+        input_schema = tools::doc_new(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_doc_new(&self, _args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -779,7 +803,7 @@ impl FundaCad {
     #[tool(
         name = "doc_open",
         description = "Load a .funda document from disk.",
-        input_schema = crate::tools::doc_open(),
+        input_schema = tools::doc_open(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_doc_open(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -805,7 +829,7 @@ impl FundaCad {
         let published = docfile::publish_all(&root, &blobs);
         let link = self.engine_link().await;
         let mut pushed_note = String::new();
-        if let Err(e) = crate::blobs::push(&link, &blobs).await {
+        if let Err(e) = blobs::push(&link, &blobs).await {
             if !published {
                 return Ok(failure(format!(
                     "the geometry of {}'s imported bodies reached neither the engine ({e}) nor {}, \
@@ -815,7 +839,7 @@ impl FundaCad {
                 )));
             }
             log(&format!("[mcp] blobs not pushed to the engine, relying on {}: {e}", root.display()));
-            pushed_note = format!("\n{}", crate::blobs::engine_problem(&e));
+            pushed_note = format!("\n{}", blobs::engine_problem(&e));
         }
         let mut st = self.state.lock().await;
         st.doc = doc;
@@ -848,7 +872,7 @@ impl FundaCad {
 `path` is a file the machine FundaCAD runs on can open, and is how anything of real size gets in. `content` is the file itself, for when you have no path to give: gzip it (`compression`, and a STEP shrinks about tenfold), and split it with `part` and `parts` if one message will not hold it.\n\
 But content is written by YOU, so the limit that binds is your own output and not this server's: roughly one message per piece, and a file needing more than a handful of pieces is one to ask for a path to instead. If you cannot reach the file from where you are, ask the person you are working with for its path on the machine FundaCAD runs on, or ask them to open it in FundaCAD themselves (File, Import Mesh), which puts it in the document for `inspect` to measure. Do not substitute a simplified stand-in for the real part: fitting to an approximation is the failure this tool exists to prevent.\n\
 The format comes from the extension unless given. A .gltf whose buffers sit in separate files needs `path`, its neighbours cannot come as `content`. A large STEP can take minutes: it is one read, so do it once and keep the document. A DXF drawing arrives as one sketch per layer on the XY plane, ready to extrude, and only its 3D faces as a body; a binary DXF goes as base64, an ASCII one may go as text. An SVG drawing arrives the same way, one sketch per top level group or Inkscape layer, Y up, healed into closed outlines that extrude with their holes; strokes come in as open curves.",
-        input_schema = crate::tools::doc_import(),
+        input_schema = tools::doc_import(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     pub async fn t_doc_import(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -858,7 +882,7 @@ The format comes from the extension unless given. A .gltf whose buffers sit in s
     #[tool(
         name = "doc_save",
         description = "Write the document to a .funda file, which the FundaCAD app opens directly. Saves to the path it was opened from if none is given. The path ends in .funda; another kind of file there is kept unless overwrite:true. Any ordinary folder works; home itself, a drive root, hidden (dot) folders and network paths are refused, and a server started with --allow-path keeps to those folders.",
-        input_schema = crate::tools::doc_save(),
+        input_schema = tools::doc_save(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_doc_save(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -895,14 +919,14 @@ The format comes from the extension unless given. A .gltf whose buffers sit in s
             }
         }
         let root = docfile::blob_dir();
-        let mut fetched = std::collections::HashMap::new();
+        let mut fetched = HashMap::new();
         let mut asking_failed = None;
         let link = st.link.clone();
         for digest in docfile::referenced_geometry(&st.doc) {
             if docfile::local_blob(&root, &digest).is_some() {
                 continue;
             }
-            match crate::blobs::fetch(&link, &digest).await {
+            match blobs::fetch(&link, &digest).await {
                 Ok(Some(data)) => {
                     fetched.insert(digest, data);
                 }
@@ -924,7 +948,7 @@ The format comes from the extension unless given. A .gltf whose buffers sit in s
         let embedded = match docfile::write_with(&path, &stamped, Some(&root), &fetched) {
             Ok(n) => n,
             Err(e) => {
-                let why = asking_failed.map_or_else(String::new, |e| format!("\n{}", crate::blobs::engine_problem(&e)));
+                let why = asking_failed.map_or_else(String::new, |e| format!("\n{}", blobs::engine_problem(&e)));
                 return Ok(failure(format!("{e}{why}")));
             }
         };
@@ -935,7 +959,7 @@ The format comes from the extension unless given. A .gltf whose buffers sit in s
             format!(
                 "
 note: left out of the file, because this build cannot read them and a .funda has no place for them: {}. Open the original .fundab in FundaCAD and save as .fundab to keep them.",
-                std::mem::take(&mut st.unread_sections).join(", ")
+                mem::take(&mut st.unread_sections).join(", ")
             )
         };
         let geometry =
@@ -950,7 +974,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "doc_get",
         description = "The document's geometry as JSON: parameters, the feature timeline in order, and `bodyIds`, the record that keeps every body's id. Pass all of it back to `doc_set` and the same ids come out; the parts it leaves out (stress study, environment, materials and the like) stay in the document. By default runs of bodyIds read as one range entry and an import's long node and part lists are left out, which `doc_set` reads back; `full` gives the document as stored.",
-        input_schema = crate::tools::doc_get(),
+        input_schema = tools::doc_get(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_doc_get(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -979,7 +1003,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "doc_set",
         description = "Replace what `doc_get` gives (features, parameters, paramDefs, bodyIds, version) with the given JSON. For wholesale rewrites; prefer the feature_* tools for edits. Every other part of the open document (stress study, environment, materials, palette, overlays, reference images) stays unless the JSON names it, and a key named with null is cleared. Keep the `bodyIds` that `doc_get` gave; without it the document is numbered as a new one, where a join keeps the id of the body it merges into.",
-        input_schema = crate::tools::doc_set(),
+        input_schema = tools::doc_set(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_doc_set(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1001,7 +1025,7 @@ note: left out of the file, because this build cannot read them and a .funda has
         if let Some(Value::Array(features)) = next.get_mut("features") {
             for f in features.iter_mut().filter_map(Value::as_object_mut) {
                 let id = f.get("id").and_then(Value::as_str).unwrap_or("a sketch").to_string();
-                match crate::shortcuts::expand(f, None) {
+                match shortcuts::expand(f, None) {
                     Ok(said) => notes.extend(said.into_iter().map(|n| format!("in {id}, {n}"))),
                     Err(why) => return Ok(failure(why)),
                 }
@@ -1021,18 +1045,18 @@ note: left out of the file, because this build cannot read them and a .funda has
         model::keep_unnamed_keys(&st.doc, &mut next);
         st.doc = next;
         model::fill_defaults(&mut st.doc);
-        fundacad_core::body_ids::ensure_map(&mut st.doc);
+        body_ids::ensure_map(&mut st.doc);
         st.doc.entry("version").or_insert_with(|| json!(model::FORMAT_VERSION));
         st.invalidate();
         st.reported = None;
         model::recompute_parameters(&mut st.doc);
-        Ok(text(st.state_line(&crate::shortcuts::noted("Replaced the document.", &notes))))
+        Ok(text(st.state_line(&shortcuts::noted("Replaced the document.", &notes))))
     }
 
     #[tool(
         name = "param_set",
         description = "Define or redefine a parameter. `expr` may be a number or an expression over other parameters (\"hub_d/2 - wall\"). Features reference it by NAME, which is what keeps the model parametric. Function arguments are separated by SEMICOLONS and trig is in degrees. Comparisons (< <= > >= == !=), && || ! yield 1 or 0, and if(cond; a; b) picks a branch: \"if(solid == 1; 0; innerX)\". Refused, changing nothing, if the expression does not resolve.",
-        input_schema = crate::tools::param_set(),
+        input_schema = tools::param_set(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_param_set(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1047,7 +1071,12 @@ note: left out of the file, because this build cannot read them and a .funda has
         let unit = args.get("unit").and_then(Value::as_str).unwrap_or("mm");
         let comment = args.get("comment").and_then(Value::as_str);
         let mut st = self.state.lock().await;
-        let d = match model::set_parameter(&mut st.doc, &name, &expr, unit, comment) {
+        let d = match model::set_parameter(
+            &mut st.doc,
+            &name,
+            &expr,
+            model::ParameterOptions { unit: unit, comment: comment },
+        ) {
             Ok(d) => d,
             Err(e) => return Ok(doc_error(e)),
         };
@@ -1065,7 +1094,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "param_remove",
         description = "Delete a parameter. Refused if anything still uses it.",
-        input_schema = crate::tools::param_remove(),
+        input_schema = tools::param_remove(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_param_remove(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1085,7 +1114,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "feature_add",
         description = "Append a feature to the timeline (or insert it at `at`). Returns the id it was given. Call `schema` for the shape of one.",
-        input_schema = crate::tools::feature_add(),
+        input_schema = tools::feature_add(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     pub async fn t_feature_add(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1100,13 +1129,13 @@ note: left out of the file, because this build cannot read them and a .funda has
             Err(e) => return Ok(doc_error(e)),
         };
         st.invalidate();
-        Ok(text(st.state_line(&crate::shortcuts::noted(&format!("Added {fid}."), &notes))))
+        Ok(text(st.state_line(&shortcuts::noted(&format!("Added {fid}."), &notes))))
     }
 
     #[tool(
         name = "feature_update",
         description = "Merge `patch` into a feature. A null value in the patch REMOVES that field. A new `type` is checked as that type, so send the fields it needs in the same patch. Pass replace=true to swap the whole body instead.",
-        input_schema = crate::tools::feature_update(),
+        input_schema = tools::feature_update(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_feature_update(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1125,14 +1154,14 @@ note: left out of the file, because this build cannot read them and a .funda has
             Err(e) => return Ok(doc_error(e)),
         };
         st.invalidate();
-        let line = crate::shortcuts::noted(&updated_line(&id, &f, &patch, replace), &notes);
+        let line = shortcuts::noted(&updated_line(&id, &f, &patch, replace), &notes);
         Ok(text(st.state_line(&line)))
     }
 
     #[tool(
         name = "feature_remove",
         description = "Delete a feature from the timeline.",
-        input_schema = crate::tools::feature_remove(),
+        input_schema = tools::feature_remove(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_feature_remove(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1153,7 +1182,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "feature_move",
         description = "Move a feature to another position in the timeline.",
-        input_schema = crate::tools::feature_move(),
+        input_schema = tools::feature_move(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_feature_move(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1176,7 +1205,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "edit",
         description = "Several feature and parameter edits in one call, applied in order and all or nothing: if one is refused, none is applied and the reply names it. Each entry of `ops` is {op, ...} with that tool's own arguments: add (feature_add), update (feature_update), remove, move, param (param_set), param_remove. Later entries may use ids that earlier ones gave. Pass build:true to build once at the end. Prefer this to a run of single feature_* calls.",
-        input_schema = crate::tools::edit(),
+        input_schema = tools::edit(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     pub async fn t_edit(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1186,7 +1215,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "material_list",
         description = "The document's render materials (the Render workspace's look of a part: colour, metal, glass, glow, paint, patterns) with every set field and which bodies and faces wear each, plus the starter materials to copy from. To dress a part: material_list, material_set, material_assign.",
-        input_schema = crate::tools::material_list(),
+        input_schema = tools::material_list(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_material_list(&self, _args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1212,7 +1241,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "material_set",
         description = "Create or edit one render material, for its looks only (stress takes its own material). Name an existing `id` to edit: the fields you leave out stay, a field sent as null goes back to its default. Otherwise it creates one; `from` starts from a copy of another. Glass: low opacity and roughness, ior 1.5. Metal: metalness 1. Glow: emissive. Car paint: clearcoat 1, flakes. Fields without a description and the surface patterns are in schema(\"material\"). Then `material_assign` puts it on bodies or faces.",
-        input_schema = crate::tools::material_set(),
+        input_schema = tools::material_set(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     pub async fn t_material_set(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1230,7 +1259,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "material_remove",
         description = "Remove render materials from the document. Bodies and faces wearing them go back to their default look.",
-        input_schema = crate::tools::material_remove(),
+        input_schema = tools::material_remove(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_material_remove(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1256,7 +1285,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "material_assign",
         description = "Put a render material on `bodies` and `faces`, or clear them with material null. Take the material id from material_list or material_set, and the faces from `inspect`.",
-        input_schema = crate::tools::material_assign(),
+        input_schema = tools::material_assign(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_material_assign(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1266,7 +1295,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "interference",
         description = "Which bodies overlap, and by how much, without changing the document. Reports every overlapping pair with the overlap's volume and box, and pairs closer than `clearance` (default 1 mm) with their gap. A long list gives its total first, largest overlap first, folds pairs alike in all but their ids into one row and shows 30 rows: `offset` pages on, `limit` 0 shows every row, `full` lists each pair with where it meets. `sweep` repeats the check at each value of a parameter, for a mechanism: {param:\"press\", from:0, to:12, steps:13} gives the clashes and the smallest gap at every step. A sweep step with more than 10 clashing pairs gives their total and its 10 largest: `offset` and `limit` page every step's pairs, `full` lists them all. A body that is not a closed solid (a surface, an open or badly joined shell, as some imports are) cannot be judged: it is listed under NOT CHECKED with why, and no pair with it is called clear. Use this, not an intersect feature, to check fits and clearances.",
-        input_schema = crate::tools::interference(),
+        input_schema = tools::interference(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_interference(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1276,7 +1305,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "section",
         description = "Cut the built bodies with a plane and get, per body, the outline in the plane as closed loops of points and the section properties: area, centroid, second moments of area about the centroid (and principal ones when they differ), furthest fibre, section modulus and polar moment. For quick beam and spring checks. `axis` and `at` cut across X, Y or Z; `origin` and `normal` cut at any angle. Changes nothing. Over 10 bodies it counts them first, folds bodies with the same section into one row, leaves the loop points out (`outline` true shows them, 5 bodies a page) and shows 30 rows: `offset` pages on, `limit` 0 shows every row, `bodies` picks some, `full` gives every body with its outline.",
-        input_schema = crate::tools::section(),
+        input_schema = tools::section(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_section(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1286,7 +1315,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "stress",
         description = "Linear static stress analysis of one body, without changing the document. Hold faces still with `fixed`, or with `supports` that are fixed, pinned (a hole or a pin, free to turn about its axis) or slider (held across the face only), push on others with `loads` (a total force in N or a pressure in MPa), add the body's own weight with `gravity`, pick a `material` by name (PLA, PETG, ABS, ASA, PA12 nylon, PC, aluminium 6061-T6, steel S235) or as {E, nu, yield, density} in MPa and g/cm3. Faces are the per-face selectors `inspect` lists with detail:true and selectors:true. A load, or a fixed support, on a place with no face of its own takes `spots` instead, each {at: [x, y, z], radius}: the surface within the radius of a point on the body. Units are mm, N and MPa. Answers with the peak von Mises stress and where, the largest deflection and where, the safety factor against yield, applied load (with the weight) against reaction, the reaction at each support, the mesh, warnings to heed, and a PNG coloured blue (low) to red (high) by stress. Takes seconds to a minute.",
-        input_schema = crate::tools::stress(),
+        input_schema = tools::stress(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_stress(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1296,7 +1325,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "printability",
         description = "Check the built parts for FDM printing before they are printed: overhangs past the angle that prints unsupported (45 deg), walls under two nozzle widths, floors under two layers, gaps narrow enough to fuse, flat ceilings bridged further than 10 mm, and shells that are not closed solids. Each finding names the face (F index, for `inspect` and `view` highlight_faces) and ends in a `view` focus. As modelled with +Z up, or `layFlat` as `export` would lay the parts. Measured on a fine mesh, the triangles an STL export holds. A flat ceiling counts as a bridge when walls hold it on two opposite sides, otherwise it is an overhang. Changes nothing. A long report counts its findings first, folds bodies alike in all but their ids and position into one row and shows 30 rows: `offset` pages on, `limit` 0 shows every row, `bodies` checks some as if printed alone, `full` gives each body its own block and focus, `all` every finding.",
-        input_schema = crate::tools::printability(),
+        input_schema = tools::printability(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_printability(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1306,7 +1335,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "sketch_merge",
         description = "Replace closed shapes of a sketch that overlap or touch (rectangles, circles, polygons, slots, loops of lines and arcs) with the lines, arcs and circles that bound their union, so the sketch has one area where the overlaps made several, and an extrude picks it with one `regions` point. Leave out a shape meant as a hole. Constraints on the merged shapes are dropped. The outline is fixed numbers: shapes sized by parameters are refused unless `bake` is true. Replies with a point inside each merged area.",
-        input_schema = crate::tools::sketch_merge(),
+        input_schema = tools::sketch_merge(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_sketch_merge(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1316,7 +1345,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "sketch_tie",
         description = "Tie a sketch's loose ends, the gaps that keep a profile from closing: every end that meets another curve only by position (within `tolerance`) gets a coincident or point on curve constraint and is moved onto what it touches, exactly, so the profile closes for the engine. `inspect` with `sketch` lists the loose ends first. An end that meets nothing within reach stays open: draw a line to close it. An end whose coordinates name a parameter is never moved.",
-        input_schema = crate::tools::sketch_tie(),
+        input_schema = tools::sketch_tie(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_sketch_tie(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1326,7 +1355,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "build",
         description = "Rebuild the document and report what came out: the bodies, their sizes, and any feature that failed. Build often, an error names the feature that caused it. isError is true if ANY feature failed, even when other features still produced bodies; the text still lists everything that did build, so check isError rather than scanning for \"FEATURE FAILED\". Over 10 bodies, bodies alike in all but their ids share one row and 30 rows show: `offset` pages on, `limit` 0 shows every row, `full` lists every body, not only the changed ones, and `inspect` with `body` gives one.",
-        input_schema = crate::tools::build(),
+        input_schema = tools::build(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_build(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1340,7 +1369,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "inspect",
         description = "Exact measurements of the built bodies. A bare call returns a one-line summary per body (volume, area, bounding box); pass detail:true and selectors:true to also list every face and edge with a ready-made SELECTOR you can paste into the next feature. Also flags seam edges and wrapping faces, which are what fillet and press/pull refuse. With `sketch` it reports that sketch's loose ends instead, the usual reason a sketch shows no closed profile: looseEnds { open: [{entity, p, at}], untied: [{entity, p, at, touches, gap, tieable}] } in sketch mm; `sketch_tie` ties the untied ones. Over 10 bodies alike ones share one row and 30 rows show, with detail or selectors 5 bodies: `offset` pages on, `limit` 0 shows all, `body` or `bodies` picks the ones you need.",
-        input_schema = crate::tools::inspect(),
+        input_schema = tools::inspect(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_inspect(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1350,7 +1379,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "measure",
         description = "Exact measurements on the B-rep, without changing the document. With one thing (`a`): a face's surface, area, normal or radius and axis, an edge's length, direction or circle, a body's volume and size. With two (`a` and `b`): the minimum distance and both closest points, the gap between parallel planar faces (a wall), centre to centre or axis to axis distance (a hole pitch), and the angle between planes, lines and axes. Things are face or edge selectors from `inspect` (detail:true, selectors:true) with their body, {body, face: n} or {body, edge: n}, a body id, or {point: [x, y, z]}. Units mm and degrees, rounded to 3 places, the raw values follow on the `raw:` line.",
-        input_schema = crate::tools::measure(),
+        input_schema = tools::measure(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_measure(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1360,7 +1389,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "view",
         description = "Render the built model as a PNG. Orthographic, flat-shaded, with edges drawn. Use it to check what the numbers cannot tell you. A render material shows as its plain colour. `section` cuts it open, which is the only way to see a bore, a pocket or a thread; `bodies` draws one part of an assembly; `focus` zooms in on a point, which is the only way to see a small feature on a large part.",
-        input_schema = crate::tools::view(),
+        input_schema = tools::view(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_view(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1370,7 +1399,7 @@ note: left out of the file, because this build cannot read them and a .funda has
     #[tool(
         name = "export",
         description = "Write the model to STEP, STL or 3MF, or one sketch (`sketch`) or flat face (`face`) to DXF or SVG at true size in mm. `separate` writes one file per body, named after the body; `body` writes one body, `bodies` a list of them, merged or with `separate`; `layFlat` turns the parts for printing. `path` ends in the format's extension; another kind of file there is kept unless overwrite:true. Refused if a feature failed to build, naming which, unless allowPartial:true is passed, in which case it writes the file anyway and still names the failures. A long `separate` list folds files of one name and size into one line and shows 30 rows: `offset` pages on, `limit` 0 shows every row, `full` lists every file.",
-        input_schema = crate::tools::export(),
+        input_schema = tools::export(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_export(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -1483,7 +1512,12 @@ note: left out of the file, because this build cannot read them and a .funda has
             }
             if let Some(how) = &lay_flat {
                 let only = (!ids.is_empty()).then_some(ids.as_slice());
-                match crate::layflat::lay_flat(&link, &mut doc, &built, how, only, separate).await {
+                match layflat::lay_flat(
+                    &mut doc,
+                    layflat::LayFlatOptions { link: &link, built: &built, how, only, apart: separate },
+                )
+                .await
+                {
                     Ok(note) => laid = note,
                     Err(e) => return Ok(failure(e)),
                 }
@@ -1493,13 +1527,13 @@ note: left out of the file, because this build cannot read them and a .funda has
         // file; a refusal removes only the folder. Beside `path`, unless the app's engine may write only in its own.
         let copy = link.export_dir.is_some();
         let tmp_root = match &link.export_dir {
-            Some(root) => match crate::stage::make(root) {
+            Some(root) => match stage::make(root) {
                 Ok(dir) => dir,
                 Err(e) => return Ok(failure(format!("Could not write in the app's folder {}: {e}", root.display()))),
             },
             None => {
                 let dir = temp_sibling(&path);
-                if let Err(e) = std::fs::create_dir(&dir) {
+                if let Err(e) = fs::create_dir(&dir) {
                     return Ok(failure(format!("Could not write beside {}: {e}", path.display())));
                 }
                 dir
@@ -1540,7 +1574,7 @@ note: left out of the file, because this build cannot read them and a .funda has
             }
         }
         let discard = || {
-            let _ = std::fs::remove_dir_all(&tmp_root);
+            let _ = fs::remove_dir_all(&tmp_root);
         };
         let reply = match link.call("export", payload).await {
             Ok(r) => r,
@@ -1589,11 +1623,11 @@ note: left out of the file, because this build cannot read them and a .funda has
                 discard();
                 return Ok(failure(why));
             }
-            if let Err(e) = crate::stage::put(&tmp_path, &path, copy) {
+            if let Err(e) = stage::put(&tmp_path, &path, copy) {
                 discard();
                 return Ok(failure(format!("Could not write {}: {e}", path.display())));
             }
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let size = fs::metadata(&path).map_or(0, |m| m.len());
             format!("Wrote {} ({size} bytes).", path.display())
         };
         discard();
@@ -1666,7 +1700,7 @@ fn place_files(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
         .unwrap_or_default();
-    if let Some(from) = written.iter().find(|from| !crate::stage::inside(from, stage)) {
+    if let Some(from) = written.iter().find(|from| !stage::inside(from, stage)) {
         return Err(format!(
             "The engine named a file outside its export folder: {}. No part was written.",
             from.display()
@@ -1683,12 +1717,12 @@ fn place_files(
     if let Some(why) = written.iter().find_map(|from| guard(&folder.join(from.file_name()?))) {
         return Err(format!("{why} No part was written."));
     }
-    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
     let (mut lines, mut sizes) = (Vec::new(), Vec::new());
     for from in &written {
         let Some(name) = from.file_name() else { continue };
         let to = folder.join(name);
-        if let Err(e) = crate::stage::put(from, &to, copy) {
+        if let Err(e) = stage::put(from, &to, copy) {
             // The ones already moved replaced what was there: say which, or
             // the folder reads as untouched when it now mixes old and new.
             let placed = if lines.is_empty() {
@@ -1698,7 +1732,7 @@ fn place_files(
             };
             return Err(format!("Could not write {}: {e}.{placed}", to.display()));
         }
-        let size = std::fs::metadata(&to).map_or(0, |m| m.len());
+        let size = fs::metadata(&to).map_or(0, |m| m.len());
         lines.push(format!("  {} ({size} bytes)", name.to_string_lossy()));
         sizes.push((name.to_string_lossy().into_owned(), size));
     }
@@ -1737,11 +1771,11 @@ fn format_exts(format: &str) -> &'static [&'static str] {
 /// Beside `path`, so moving out never crosses a filesystem and removing it never touches `path`;
 /// the pid in the name keeps two agents exporting to one path apart.
 fn temp_sibling(path: &Path) -> PathBuf {
-    let pid = std::process::id();
+    let pid = process::id();
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("export");
     let dir = path.with_file_name(format!(".{name}.partial-{pid}"));
     // Left by an export this process never finished; nobody else's.
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     dir
 }
 
@@ -2025,7 +2059,7 @@ impl FundaCad {
                 Some((was, p)) if was == line && p == print => {}
                 // Same size, volume and counts but different geometry: moved, turned, or a hole moved inside it.
                 Some((was, _)) if was == line => {
-                    rows.push((id.clone(), format!("{line} (moved or reshaped, same size)")))
+                    rows.push((id.clone(), format!("{line} (moved or reshaped, same size)")));
                 }
                 _ => rows.push((id.clone(), line.clone())),
             }
@@ -2059,8 +2093,8 @@ impl FundaCad {
             };
             let mut st = self.state.lock().await;
             model::recompute_parameters(&mut st.doc);
-            return match crate::looseends::find(&st.doc, sketch, tol) {
-                Ok(le) => text(crate::looseends::summary(sketch, &le)),
+            return match looseends::find(&st.doc, sketch, tol) {
+                Ok(le) => text(looseends::summary(sketch, &le)),
                 Err(why) => failure(why),
             };
         }
@@ -2233,17 +2267,24 @@ impl FundaCad {
         if mesh.is_empty() {
             return failure("Nothing to render: the document produced no bodies.");
         }
-        let w =
-            args.get("width").and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(640).clamp(64, MAX_IMAGE_PX) as u32;
-        let h = args.get("height").and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(480).clamp(64, MAX_IMAGE_PX)
-            as u32;
+        let w = u32::try_from(
+            args.get("width").and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(640).clamp(64, MAX_IMAGE_PX),
+        )
+        .unwrap_or_default();
+        let h = args
+            .get("height")
+            .and_then(Value::as_i64)
+            .filter(|n| *n != 0)
+            .unwrap_or(480)
+            .clamp(64, MAX_IMAGE_PX)
+            .try_into()
+            .unwrap_or_default();
         let highlight = match index_set(args.get("highlight_faces")) {
             Some(faces) if !faces.is_empty() => {
-                let body = args
-                    .get("highlight_body")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| mesh[0].get("id").and_then(Value::as_str).unwrap_or_default().to_string());
+                let body = args.get("highlight_body").and_then(Value::as_str).map_or_else(
+                    || mesh[0].get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    str::to_string,
+                );
                 Some((body, faces))
             }
             _ => None,
@@ -2284,7 +2325,7 @@ impl FundaCad {
             Ok(c) => c,
             Err(e) => return failure(e),
         };
-        let png = match crate::png::encode(&canvas) {
+        let png = match png::encode(&canvas) {
             Ok(p) => p,
             Err(e) => return failure(e),
         };
@@ -2322,13 +2363,13 @@ impl FundaCad {
         }
         CallToolResult::success(vec![
             ContentBlock::text(caption),
-            ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&png), "image/png"),
+            ContentBlock::image(STANDARD.encode(&png), "image/png"),
         ])
     }
 }
 
 /// Refused by name, since an ignored `view {az: 180}` drew the default iso and looked like it had worked.
-fn unknown_arguments(name: &str, tool: &rmcp::model::Tool, args: &JsonObject) -> Option<CallToolResult> {
+fn unknown_arguments(name: &str, tool: &Tool, args: &JsonObject) -> Option<CallToolResult> {
     let known = tool.input_schema.get("properties").and_then(Value::as_object)?;
     let unknown: Vec<&String> = args.keys().filter(|k| !known.contains_key(k.as_str())).collect();
     if unknown.is_empty() {
@@ -2426,14 +2467,14 @@ impl FundaCad {
             let mut done = Vec::new();
             let mut notes = Vec::new();
             for (n, entry) in ops.iter().enumerate() {
-                match crate::edits::apply(&mut doc, entry, &mut notes) {
+                match edits::apply(&mut doc, entry, &mut notes) {
                     Ok(d) => done.push(d),
-                    Err(why) => return failure(crate::edits::refused(n + 1, ops.len(), entry, &why)),
+                    Err(why) => return failure(edits::refused(n + 1, ops.len(), entry, &why)),
                 }
             }
             st.doc = doc;
             st.invalidate();
-            st.state_line(&crate::shortcuts::noted(&crate::edits::summary(&done), &notes))
+            st.state_line(&shortcuts::noted(&edits::summary(&done), &notes))
         };
         self.then_build(head, args).await
     }
@@ -2465,7 +2506,7 @@ impl FundaCad {
         let (link, doc, plan) = {
             let mut st = self.state.lock().await;
             model::recompute_parameters(&mut st.doc);
-            match crate::sketchmerge::plan(&st.doc, args) {
+            match sketchmerge::plan(&st.doc, args) {
                 Ok(p) => (st.link.clone(), st.doc.clone(), p),
                 Err(why) => return failure(why),
             }
@@ -2487,12 +2528,12 @@ impl FundaCad {
                     plan.sketch
                 ));
             }
-            let merged = match crate::sketchmerge::apply(&mut st.doc, &plan, &outline) {
+            let merged = match sketchmerge::apply(&mut st.doc, &plan, &outline) {
                 Ok(m) => m,
                 Err(why) => return failure(why),
             };
             st.invalidate();
-            st.state_line(&crate::sketchmerge::reply(&plan, &merged))
+            st.state_line(&sketchmerge::reply(&plan, &merged))
         };
         self.then_build(head, args).await
     }
@@ -2508,7 +2549,7 @@ impl FundaCad {
         let head = {
             let mut st = self.state.lock().await;
             model::recompute_parameters(&mut st.doc);
-            let tied = match crate::looseends::tie(&mut st.doc, sketch, tol) {
+            let tied = match looseends::tie(&mut st.doc, sketch, tol) {
                 Ok(t) => t,
                 Err(why) => return failure(why),
             };
@@ -2524,7 +2565,7 @@ impl FundaCad {
                 line.push_str(&format!(", could not move {}", tied.skipped.join(", ")));
             }
             line.push('\n');
-            line.push_str(&crate::looseends::summary(sketch, &tied.left));
+            line.push_str(&looseends::summary(sketch, &tied.left));
             st.state_line(&line)
         };
         self.then_build(head, args).await
@@ -2532,7 +2573,7 @@ impl FundaCad {
 
     async fn interference(&self, args: &JsonObject) -> CallToolResult {
         let clearance = match args.get("clearance").filter(|v| !v.is_null()) {
-            None => crate::clash::DEFAULT_CLEARANCE,
+            None => clash::DEFAULT_CLEARANCE,
             Some(v) => match v.as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
                 Some(c) => c,
                 None => return failure(format!("`clearance` is a distance in mm, 0 or more, got {v}")),
@@ -2545,7 +2586,7 @@ impl FundaCad {
             .unwrap_or_default();
         let sweep = match args.get("sweep").filter(|v| !v.is_null()) {
             None => None,
-            Some(v) => match crate::clash::sweep_of(v) {
+            Some(v) => match clash::sweep_of(v) {
                 Ok(s) => Some(s),
                 Err(e) => return failure(e),
             },
@@ -2595,10 +2636,10 @@ impl FundaCad {
             if bodies.is_empty() {
                 return None;
             }
-            let missing = crate::clash::missing(r, &bodies);
+            let missing = clash::missing(r, &bodies);
             (!missing.is_empty()).then(|| {
                 let names = missing.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", ");
-                let failed = crate::clash::failures(r);
+                let failed = clash::failures(r);
                 let mut why = format!("no body {names} in this build. Check the ids or names against `build`.");
                 if !failed.is_empty() {
                     // Maybe the name is right and its feature failed.
@@ -2617,8 +2658,8 @@ impl FundaCad {
             if let Some(refusal) = unknown(&r) {
                 return refusal;
             }
-            let mut out = crate::clash::report(&r, clearance, page, full);
-            let failed = crate::clash::failures(&r);
+            let mut out = clash::report(&r, clearance, page, full);
+            let failed = clash::failures(&r);
             if !failed.is_empty() {
                 out.push_str("\nSome features failed, so this checked what did build:\n");
                 out.push_str(&failed.join("\n"));
@@ -2637,28 +2678,38 @@ impl FundaCad {
             ));
         };
         let unit = def.get("unit").and_then(Value::as_str).unwrap_or("mm").to_string();
-        let mut steps: Vec<crate::clash::Step> = Vec::new();
+        let mut steps: Vec<clash::Step> = Vec::new();
         for value in &sweep.values {
             let mut d = doc.clone();
-            let reply = match model::set_parameter(&mut d, &sweep.param, &json!(value), &unit, None) {
+            let reply = match model::set_parameter(
+                &mut d,
+                &sweep.param,
+                &json!(value),
+                model::ParameterOptions { unit: &unit, comment: None },
+            ) {
                 Err(e) => Err(e.to_string()),
                 Ok(_) => ask(d).await,
             };
-            steps.push(crate::clash::Step { value: *value, reply });
+            steps.push(clash::Step { value: *value, reply });
         }
-        let report = crate::clash::sweep_paged(&sweep.param, &unit, &steps, clearance, &bodies, page, full);
+        let report = clash::sweep_paged(
+            clash::SweepRequest { param: &sweep.param, unit: &unit, clearance, asked: &bodies },
+            &steps,
+            page,
+            full,
+        );
         let built: Vec<&Value> = steps.iter().filter_map(|s| s.reply.as_ref().ok()).collect();
         if built.is_empty() {
             return failure(report);
         }
         // Missing at every step that built means no step checked what was asked. Missing at some (a failed feature,
         // a join that merged it away) is a note on those steps and in the summary.
-        let never: Vec<String> = crate::clash::missing(built[0], &bodies)
+        let never: Vec<String> = clash::missing(built[0], &bodies)
             .into_iter()
-            .filter(|b| built.iter().all(|r| crate::clash::missing(r, &bodies).contains(b)))
+            .filter(|b| built.iter().all(|r| clash::missing(r, &bodies).contains(b)))
             .collect();
         if !never.is_empty() {
-            let failed = built.iter().any(|r| !crate::clash::failures(r).is_empty());
+            let failed = built.iter().any(|r| !clash::failures(r).is_empty());
             return failure(format!(
                 "no body {} at any step of the sweep. Check the ids or names against `build`{}.\n{report}",
                 never.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", "),
@@ -2671,7 +2722,7 @@ impl FundaCad {
 
 impl FundaCad {
     async fn section(&self, args: &JsonObject) -> CallToolResult {
-        let plane = match crate::section::plane_of(args) {
+        let plane = match section::plane_of(args) {
             Ok(p) => p,
             Err(e) => return failure(e),
         };
@@ -2700,7 +2751,7 @@ impl FundaCad {
                 call_args([
                     ("document", Value::Object(doc.clone())),
                     ("revision", json!(1)),
-                    ("tolerance", json!(crate::section::TOLERANCE)),
+                    ("tolerance", json!(section::TOLERANCE)),
                 ]),
             )
             .await
@@ -2728,7 +2779,7 @@ impl FundaCad {
             if !wanted.is_empty() && !wanted.iter().any(|w| w == b.id() || *w == name_of(b)) {
                 continue;
             }
-            let cut = crate::section::cut(b, &plane);
+            let cut = section::cut(b, &plane);
             if cut.loops.is_empty() && cut.open.is_empty() {
                 missed.push(b.id().to_string());
                 continue;
@@ -2750,9 +2801,9 @@ impl FundaCad {
         let mut rows = Vec::new();
         for (b, cut) in &cuts {
             let id = b.id();
-            area += crate::section::properties(&cut.loops).area;
-            let mut text = crate::section::report(id, &name_of(b), &plane, cut, outline);
-            let mut same = if full || !long { String::new() } else { crate::section::alike(&plane, cut, outline) };
+            area += section::properties(&cut.loops).area;
+            let mut text = section::report(id, &name_of(b), &plane, cut, outline);
+            let mut same = if full || !long { String::new() } else { section::alike(&plane, cut, outline) };
             if let Some(why) = unsound.get(id) {
                 text.push_str(&format!(
                     "\n  NOT A SOUND SOLID: {id} {why}. This section can miss material or count a hole as material"
@@ -2767,7 +2818,7 @@ impl FundaCad {
         } else {
             let left_out = long && !outline && asked_outline.is_none();
             out.push('\n');
-            out.push_str(&crate::section::listing(rows, area, page, full, left_out).join("\n"));
+            out.push_str(&section::listing(rows, area, page, full, left_out).join("\n"));
         }
         if !missed.is_empty() && !wanted.is_empty() {
             out.push_str(&format!("\nThe plane misses {}.", missed.join(", ")));
@@ -2803,9 +2854,11 @@ impl FundaCad {
         let mut out = vec![];
         for (id, face) in faces {
             let Some(body) = mesh.iter().find(|b| b.id() == id) else { continue };
-            let prints = by_body.entry(id).or_insert_with(|| crate::face_prints::body_prints(body));
-            if let Some(print) = prints.get(*face as usize) {
-                out.push((materials_doc::face_key(id, *face), print.clone()));
+            let prints = by_body.entry(id).or_insert_with(|| face_prints::body_prints(body));
+            if let Ok(face_index) = usize::try_from(*face) {
+                if let Some(print) = prints.get(face_index) {
+                    out.push((materials_doc::face_key(id, *face), print.clone()));
+                }
             }
         }
         Ok(out)
@@ -2914,7 +2967,7 @@ impl FundaCad {
     }
 
     async fn measure(&self, args: &JsonObject) -> CallToolResult {
-        let mut payload = match crate::measure::request_of(args) {
+        let mut payload = match measure::request_of(args) {
             Ok(p) => p,
             Err(e) => return failure(e),
         };
@@ -2932,11 +2985,11 @@ impl FundaCad {
             return failure(format!("Could not measure: {}", error_message(&reply)));
         }
         let r = reply.get("result").cloned().unwrap_or_else(|| json!({}));
-        text(crate::measure::report(&r))
+        text(measure::report(&r))
     }
 
     async fn stress(&self, args: &JsonObject) -> CallToolResult {
-        let request = match crate::stress::request_of(args) {
+        let request = match stress::request_of(args) {
             Ok(r) => r,
             Err(e) => return failure(e),
         };
@@ -2945,7 +2998,10 @@ impl FundaCad {
             Err(e) => return e,
         };
         let side = |key: &str, default: i64| {
-            args.get(key).and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(default).clamp(64, MAX_IMAGE_PX) as u32
+            u32::try_from(
+                args.get(key).and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(default).clamp(64, MAX_IMAGE_PX),
+            )
+            .unwrap_or_default()
         };
         let (w, h) = (side("width", 640), side("height", 480));
         let wanted = request.payload.get("body").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -2967,11 +3023,11 @@ impl FundaCad {
             if let Some(refusal) = Self::missing_body(&link, &doc, &wanted).await {
                 return refusal;
             }
-            return failure(format!("The analysis was refused: {why}{}", crate::stress::finer_hint(&reply)));
+            return failure(format!("The analysis was refused: {why}{}", stress::finer_hint(&reply)));
         }
         let r = reply.get("result").cloned().unwrap_or_else(|| json!({}));
-        let mut out = crate::stress::report(&r, &request.supports);
-        let failed = crate::clash::failures(&r);
+        let mut out = stress::report(&r, &request.supports);
+        let failed = clash::failures(&r);
         if !failed.is_empty() {
             out.push_str("\nSome features failed, so this analysed what did build:\n");
             out.push_str(&failed.join("\n"));
@@ -2979,7 +3035,7 @@ impl FundaCad {
         if !request.image {
             return text(out);
         }
-        let Some(surface) = crate::stress::surface_of(&r) else {
+        let Some(surface) = stress::surface_of(&r) else {
             out.push_str("\nNo picture: the reply carried no surface to draw.");
             return text(out);
         };
@@ -2993,7 +3049,7 @@ impl FundaCad {
             color_bar: true,
             ..ViewRequest::default()
         };
-        let png = match render::render(std::slice::from_ref(&surface), &view).and_then(|c| crate::png::encode(&c)) {
+        let png = match render::render(slice::from_ref(&surface), &view).and_then(|c| png::encode(&c)) {
             Ok(p) => p,
             Err(e) => return failure(format!("{out}\nThe picture could not be drawn: {e}")),
         };
@@ -3007,10 +3063,7 @@ impl FundaCad {
             None => camera.view.clone(),
         };
         out.push_str(&format!("\n{where_} view of {}, {w}x{h}. {}", surface.id, surface.scale()));
-        CallToolResult::success(vec![
-            ContentBlock::text(out),
-            ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&png), "image/png"),
-        ])
+        CallToolResult::success(vec![ContentBlock::text(out), ContentBlock::image(STANDARD.encode(&png), "image/png")])
     }
 
     /// A refusal naming `wanted` and the bodies there are, with every feature
@@ -3032,7 +3085,7 @@ impl FundaCad {
         if find_body(built, wanted).is_some() {
             return None;
         }
-        let failed = crate::clash::failures(r);
+        let failed = clash::failures(r);
         let mut why = if built.is_empty() {
             format!("nothing built, so there is no body '{wanted}' to analyse.")
         } else {
@@ -3133,8 +3186,8 @@ impl FundaCad {
             return failure(error_message(&reply));
         }
         let r = reply.get("result").cloned().unwrap_or_else(|| json!({}));
-        let mut out = crate::printrep::condensed(&r, page, full, topology);
-        let failed = crate::clash::failures(&r);
+        let mut out = printrep::condensed(&r, page, full, topology);
+        let failed = clash::failures(&r);
         let nothing = r.get("bodies").and_then(Value::as_array).is_none_or(Vec::is_empty);
         if nothing {
             if !failed.is_empty() {
@@ -3175,7 +3228,7 @@ impl FundaCad {
                 Err(e) => return e,
             };
             let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            let exts: Vec<&str> = std::iter::once(ext.as_str()).filter(|e| !e.is_empty()).collect();
+            let exts: Vec<&str> = iter::once(ext.as_str()).filter(|e| !e.is_empty()).collect();
             let path = match self.reached(AskKind::Open, "doc_import", path, &exts).await {
                 Ok(p) => p,
                 Err(e) => return e,
@@ -3186,8 +3239,7 @@ impl FundaCad {
             let fmt = args
                 .get("format")
                 .and_then(Value::as_str)
-                .map(upload::format_told_as)
-                .unwrap_or_else(|| upload::import_format(&path.to_string_lossy()).to_string());
+                .map_or_else(|| upload::import_format(&path.to_string_lossy()).to_string(), upload::format_told_as);
             if !IMPORT_FORMATS.contains(&fmt.as_str()) {
                 return failure(format!("Cannot import '{fmt}' files. Formats: {}.", IMPORT_FORMATS.join(", ")));
             }
@@ -3219,7 +3271,9 @@ impl FundaCad {
             }
             let unpacked = {
                 let mut st = self.state.lock().await;
-                let up = st.uploads.get_mut(&id).expect("just spooled");
+                let Some(up) = st.uploads.get_mut(&id) else {
+                    return failure("the upload expired before it could be unpacked.");
+                };
                 upload::unpack(up).map(|p| (p, up.fmt.clone(), up.name.clone()))
             };
             match unpacked {
@@ -3419,7 +3473,9 @@ impl FundaCad {
             id
         };
         let written = {
-            let up = st.uploads.get_mut(&id).expect("present");
+            let Some(up) = st.uploads.get_mut(&id) else {
+                return Err(upload::UploadError("the upload expired before this part arrived.".into()));
+            };
             up.write(args.get("content"), part)
         };
         if let Err(e) = written {
@@ -3443,7 +3499,7 @@ impl ServerHandler for FundaCad {
     fn get_info(&self) -> ServerConfig {
         // `instructions` cannot await the lock, so the working order goes out as at start-up, when a host reads it.
         // `call_live` keeps the live rules true afterwards.
-        let live = self.state.try_lock().map(|s| s.live.is_some()).unwrap_or(false);
+        let live = self.state.try_lock().is_ok_and(|s| s.live.is_some());
         let instructions = instructions_for(live);
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("fundacad", "0.1.0"))

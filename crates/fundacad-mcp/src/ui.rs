@@ -13,8 +13,17 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::link;
 use crate::server::{failure, log, text, truthy, FundaCad, MAX_IMAGE_PX};
+use crate::tools;
+use crate::upload;
 use crate::{docfile, write_target};
+use std::env;
+use std::fs;
+use std::os;
+use std::path;
+use std::sync;
+use tokio::time as tokio_time;
 
 pub const UI_TOOLS: &[&str] = &["ui_open", "ui_do", "ui_read", "ui_shot", "ui_close"];
 
@@ -26,8 +35,8 @@ const INSTALL_HINT: &str = "pip install -e tools/harness into the Python that FU
 
 /// `FUNDACAD_HARNESS_PYTHON`, else the Python on PATH.
 pub fn python_command() -> Vec<String> {
-    match std::env::var("FUNDACAD_HARNESS_PYTHON").ok().filter(|p| !p.trim().is_empty()) {
-        Some(p) => crate::link::split_command(&p),
+    match env::var("FUNDACAD_HARNESS_PYTHON").ok().filter(|p| !p.trim().is_empty()) {
+        Some(p) => link::split_command(&p),
         None => vec![if cfg!(windows) { "python" } else { "python3" }.into()],
     }
 }
@@ -45,11 +54,11 @@ pub struct UiBridge {
     stdin: Option<ChildStdin>,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: u64,
-    said: Arc<std::sync::Mutex<VecDeque<String>>>,
+    said: Arc<sync::Mutex<VecDeque<String>>>,
     python: String,
     home: WorkFolder,
     #[cfg(windows)]
-    job: crate::link::job::ProcessJob,
+    job: link::job::ProcessJob,
 }
 
 impl UiBridge {
@@ -62,12 +71,12 @@ impl UiBridge {
         let home = WorkFolder::new()?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).args(["-m", "fundacad_harness", "serve"]);
-        let mut engine = crate::link::engine_command();
+        let mut engine = link::engine_command();
         if engine.first().is_some_and(|p| Path::new(p).is_file()) {
             engine[0] = absolute(&engine[0]);
             cmd.env("FUNDACAD_ENGINE_CMD", join_command(&engine));
         }
-        if std::env::var_os("FUNDACAD_REPO").is_none() {
+        if env::var_os("FUNDACAD_REPO").is_none() {
             if let Some(repo) = host_checkout() {
                 cmd.env("FUNDACAD_REPO", repo);
             }
@@ -87,13 +96,13 @@ impl UiBridge {
         })?;
         #[cfg(windows)]
         let job = {
-            let job = crate::link::job::ProcessJob::new();
+            let job = link::job::ProcessJob::new();
             if let Some(pid) = child.id() {
                 job.adopt(pid);
             }
             job
         };
-        let said = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let said = Arc::new(sync::Mutex::new(VecDeque::new()));
         if let Some(stderr) = child.stderr.take() {
             let said = said.clone();
             tokio::spawn(async move {
@@ -109,7 +118,9 @@ impl UiBridge {
             });
         }
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped");
+        let Some(stdout) = child.stdout.take() else {
+            return Err("UI harness stdout was not piped".into());
+        };
         log(&format!("[mcp] started the ui harness with {python}"));
         Ok(UiBridge {
             child,
@@ -135,7 +146,7 @@ impl UiBridge {
         if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
             return Err(self.gone().await);
         }
-        let answer = tokio::time::timeout(RELAY_TIMEOUT, async {
+        let answer = tokio_time::timeout(RELAY_TIMEOUT, async {
             loop {
                 match self.lines.next_line().await {
                     Ok(Some(line)) => {
@@ -164,8 +175,8 @@ impl UiBridge {
 
     async fn gone(&mut self) -> String {
         // The stderr reader may still be draining what the child said last.
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tokio_time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        tokio_time::sleep(Duration::from_millis(100)).await;
         let said: Vec<String> = self.said.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
         if said.iter().any(|l| l.contains("No module named")) {
             return format!("the harness is not installed for {}: {INSTALL_HINT}.", self.python);
@@ -185,7 +196,7 @@ impl UiBridge {
     /// Ends stdin, which closes the session and all it started, and kills the child only if that takes too long.
     pub async fn stop(mut self) {
         self.stdin = None;
-        if tokio::time::timeout(CLOSE_GRACE, self.child.wait()).await.is_err() {
+        if tokio_time::timeout(CLOSE_GRACE, self.child.wait()).await.is_err() {
             let _ = self.child.kill().await;
         }
         #[cfg(windows)]
@@ -199,17 +210,17 @@ struct WorkFolder(PathBuf);
 
 impl WorkFolder {
     fn new() -> Result<WorkFolder, String> {
-        let dir = std::env::temp_dir().join(format!("fundacad-ui-{}", crate::upload::token_hex(8)));
+        let dir = env::temp_dir().join(format!("fundacad-ui-{}", upload::token_hex(8)));
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("could not make a working folder for the ui harness: {e}"))?;
         Ok(WorkFolder(dir))
     }
 
     fn remove(&self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -220,12 +231,12 @@ impl Drop for WorkFolder {
 }
 
 fn absolute(path: &str) -> String {
-    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+    path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
 /// The checkout the host runs in, found as the harness's own find_repo would from there.
 fn host_checkout() -> Option<PathBuf> {
-    let here = std::env::current_dir().ok()?;
+    let here = env::current_dir().ok()?;
     here.ancestors().find(|d| d.join("package.json").is_file() && d.join("src-tauri").is_dir()).map(PathBuf::from)
 }
 
@@ -254,7 +265,9 @@ impl FundaCad {
                 Err(why) => return failure(why),
             }
         }
-        let bridge = ui.as_mut().expect("set above");
+        let Some(bridge) = ui.as_mut() else {
+            return failure("could not start the UI harness.");
+        };
         match bridge.request(call, Value::Object(args)).await {
             Ok(reply) => reply_result(&reply),
             Err(why) => {
@@ -283,7 +296,7 @@ impl FundaCad {
     #[tool(
         name = "ui_open",
         description = "Open a private copy of the FundaCAD app in a browser, against its own engine, to use it the way a person does: real clicks, typing and drags. It is never the user's window, and its document is its own: doc_get and inspect do not see it, so to measure what you built, ui_do save_as a .funda file, then doc_open and inspect it. Takes about 10 s. A second call says what is open. Then ui_do to act, ui_read to see, ui_shot for a picture, ui_close when done.",
-        input_schema = crate::tools::ui_open(),
+        input_schema = tools::ui_open(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_ui_open(&self, mut args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -304,7 +317,7 @@ impl FundaCad {
     #[tool(
         name = "ui_do",
         description = "Do steps in the open app, as a person would. One line per step done and the status line come back; a failing step stops the rest and is an error. Read refs with ui_read screen first rather than guessing.",
-        input_schema = crate::tools::ui_do(),
+        input_schema = tools::ui_do(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     pub async fn t_ui_do(&self, mut args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -336,7 +349,7 @@ impl FundaCad {
     #[tool(
         name = "ui_read",
         description = "What the open app shows, as short text: screen (the visible controls with their refs), history, bodies, status, errors, selection, handles.",
-        input_schema = crate::tools::ui_read(),
+        input_schema = tools::ui_read(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_ui_read(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -346,7 +359,7 @@ impl FundaCad {
     #[tool(
         name = "ui_shot",
         description = "A picture of the open app, or of one control. Costs far more context than ui_read, ask only when the look matters.",
-        input_schema = crate::tools::ui_shot(),
+        input_schema = tools::ui_shot(),
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_ui_shot(&self, mut args: JsonObject) -> Result<CallToolResult, McpError> {
@@ -359,7 +372,7 @@ impl FundaCad {
     #[tool(
         name = "ui_close",
         description = "Close the private app, its browser and its engine.",
-        input_schema = crate::tools::ui_close(),
+        input_schema = tools::ui_close(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub async fn t_ui_close(&self, args: JsonObject) -> Result<CallToolResult, McpError> {

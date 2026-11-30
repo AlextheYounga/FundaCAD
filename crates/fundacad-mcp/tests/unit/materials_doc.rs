@@ -16,7 +16,7 @@ fn ids(doc: &Doc) -> Vec<String> {
 }
 
 fn find(doc: &Doc, id: &str) -> Value {
-    library(doc).into_iter().find(|m| m["id"] == id).map(Value::Object).unwrap_or(Value::Null)
+    library(doc).into_iter().find(|m| m["id"] == id).map_or(Value::Null, Value::Object)
 }
 
 /// `count` unit squares stacked up from `z`, one face each.

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use serde_json::{json, Map, Value};
 
 use crate::model::{self, Doc};
+use crate::server;
 
 /// What a merge will do, checked against the document before the engine is asked.
 #[derive(Debug, Clone)]
@@ -316,7 +317,7 @@ pub fn reply(plan: &Plan, m: &Merged) -> String {
             n => format!(" with {n} holes"),
         }
     );
-    let seeds: Vec<String> = m.seeds.iter().filter(|s| !s.is_null()).map(crate::server::py_json).collect();
+    let seeds: Vec<String> = m.seeds.iter().filter(|s| !s.is_null()).map(server::py_json).collect();
     if !seeds.is_empty() {
         out.push_str(&format!(
             " A point inside {}: {}.",

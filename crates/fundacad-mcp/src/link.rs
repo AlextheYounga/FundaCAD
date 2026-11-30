@@ -14,9 +14,21 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite_tungstenite::Message;
 
+use crate::app_session;
 use crate::mesh::MeshBody;
+use fundacad_protocol::frame as fundacad_protocol_frame;
+use std::env;
+use std::fs;
+use std::iter;
+use std::mem;
+use std::net;
+use std::time;
+use tokio::net as tokio_net;
+use tokio::time as tokio_time;
+use tokio_tungstenite::tungstenite as tokio_tungstenite_tungstenite;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// How long to wait for the spawned engine to print LISTENING.
@@ -36,9 +48,7 @@ const PREFIX: &str = "FUNDACAD_";
 const LEGACY_PREFIXES: &[&str] = &["SINDRI_", "SINDRICAD_"];
 
 pub fn appenv(suffix: &str) -> Option<String> {
-    std::iter::once(PREFIX)
-        .chain(LEGACY_PREFIXES.iter().copied())
-        .find_map(|p| std::env::var(format!("{p}{suffix}")).ok())
+    iter::once(PREFIX).chain(LEGACY_PREFIXES.iter().copied()).find_map(|p| env::var(format!("{p}{suffix}")).ok())
 }
 
 /// `FUNDACAD_ENGINE_<suffix>`, else the retired `FUNDACAD_SIDECAR_<suffix>` of the Python engine.
@@ -60,7 +70,7 @@ pub enum Mode {
 
 /// Forgiving about spelling: inside an MCP host a refusal reads as "the server exited", its reason in an unread log.
 pub fn mode_from_env() -> Mode {
-    match std::env::var("FUNDACAD_MCP_MODE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+    match env::var("FUNDACAD_MCP_MODE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "attach" => Mode::Attach,
         "standalone" => Mode::Standalone,
         _ => Mode::Auto,
@@ -89,7 +99,7 @@ fn app_names() -> [&'static str; 2] {
 /// only it registers, the test the beta CI job applies to its bundle.
 pub fn is_rust_engine_app(path: &Path) -> bool {
     const MARKER: &[u8] = b"engine_attach";
-    std::fs::read(path).is_ok_and(|bytes| bytes.windows(MARKER.len()).any(|w| w == MARKER))
+    fs::read(path).is_ok_and(|bytes| bytes.windows(MARKER.len()).any(|w| w == MARKER))
 }
 
 /// The program and arguments before `--ws`. `FUNDACAD_ENGINE_CMD` overrides it when that binary exists; else the
@@ -101,7 +111,7 @@ pub fn engine_command() -> Vec<String> {
             return parts;
         }
     }
-    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let beside = env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
     if let Some(p) = beside.as_ref().map(|d| d.join(exe_name())).filter(|p| p.is_file()) {
         return vec![p.to_string_lossy().into_owned()];
     }
@@ -109,10 +119,10 @@ pub fn engine_command() -> Vec<String> {
     if let Some(app) = app {
         return vec![app.to_string_lossy().into_owned(), "--engine".into()];
     }
-    let here = std::env::current_exe()
+    let here = env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
-        .or_else(|| std::env::current_dir().ok())
+        .or_else(|| env::current_dir().ok())
         .unwrap_or_default();
     if let Some(built) = target_dir_engine(&here, cfg!(debug_assertions)) {
         return vec![built.to_string_lossy().into_owned()];
@@ -165,7 +175,7 @@ pub fn split_command(text: &str) -> Vec<String> {
             }
             None if ch.is_whitespace() => {
                 if any || !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+                    out.push(mem::take(&mut cur));
                     any = false;
                 }
             }
@@ -180,7 +190,7 @@ pub fn split_command(text: &str) -> Vec<String> {
 
 fn free_port() -> io::Result<u16> {
     // A race, something may take the port before the engine binds, but the engine names a bind failure.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let listener = net::TcpListener::bind(("127.0.0.1", 0))?;
     Ok(listener.local_addr()?.port())
 }
 
@@ -189,7 +199,9 @@ fn mint_token() -> String {
     if getrandom::fill(&mut bytes).is_err() {
         // Only reachable when the OS has no entropy source at all; a private
         // engine on loopback is still better than refusing to start.
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let n = time::SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or_default());
         bytes[..8].copy_from_slice(&n.to_le_bytes());
     }
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -198,7 +210,7 @@ fn mint_token() -> String {
 
 /// One WebSocket to an engine, and the request/reply pairing on it.
 pub struct Socket {
-    ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: WebSocketStream<MaybeTlsStream<tokio_net::TcpStream>>,
 }
 
 impl Socket {
@@ -207,9 +219,7 @@ impl Socket {
         // parser refuses, and the client reports an unfinished handshake with nothing to point at.
         let url = format!("ws://127.0.0.1:{port}/?token={token}");
         // A rebuild reply of a large assembly is tens of MB, far past tungstenite's 16 MiB default.
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(None)
-            .max_frame_size(None);
+        let config = WebSocketConfig::default().max_message_size(None).max_frame_size(None);
         let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
@@ -240,7 +250,7 @@ impl Socket {
             let text = match msg {
                 Message::Text(t) => t.to_string(),
                 Message::Binary(b) => {
-                    let (mut value, mut bufs) = fundacad_protocol::frame::decode_frame_raw(&b)
+                    let (mut value, mut bufs) = fundacad_protocol_frame::decode_frame_raw(&b)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     let mut meshes = Vec::new();
                     if let Some(result) = value.get_mut("result").and_then(Value::as_object_mut) {
@@ -295,12 +305,12 @@ impl Socket {
     }
 }
 
-fn closed(e: tokio_tungstenite::tungstenite::Error) -> io::Error {
+fn closed(e: tokio_tungstenite_tungstenite::Error) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
 }
 
 /// The request did not leave, so sending it again cannot apply it twice.
-fn unsent(e: tokio_tungstenite::tungstenite::Error) -> io::Error {
+fn unsent(e: tokio_tungstenite_tungstenite::Error) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, e.to_string())
 }
 
@@ -394,13 +404,13 @@ impl EngineLink {
     pub async fn for_mode(
         mode: Mode,
         log: impl Fn(&str),
-    ) -> Result<(EngineLink, Option<crate::app_session::AppSession>), String> {
+    ) -> Result<(EngineLink, Option<app_session::AppSession>), String> {
         if engine_env("TOKEN").is_some_and(|t| !t.is_empty()) {
             log("[mcp] attaching to the engine named in the environment");
             return Ok((EngineLink::from_env(), None));
         }
         if mode != Mode::Standalone {
-            let found = crate::app_session::find_running_app(None, crate::app_session::PROBE_TIMEOUT).await;
+            let found = app_session::find_running_app(None, app_session::PROBE_TIMEOUT).await;
             if let Some(app) = found {
                 log(&format!(
                     "[mcp] FundaCAD is open (pid {}), attaching to its engine on port {}",
@@ -420,7 +430,7 @@ impl EngineLink {
             }
             log(&format!(
                 "[mcp] no FundaCAD window is open, starting a private engine (looked for {})",
-                crate::app_session::session_file_path(None).display()
+                app_session::session_file_path(None).display()
             ));
         } else {
             log("[mcp] standalone by configuration, starting a private engine");
@@ -454,7 +464,7 @@ impl EngineLink {
         cmd.args(&argv[1..]).arg("--ws");
         // Current names only and the retired ones cleared, since a child handed two disagreeing
         // auth tokens would pick one by its own lookup order.
-        for prefix in std::iter::once(PREFIX).chain(LEGACY_PREFIXES.iter().copied()) {
+        for prefix in iter::once(PREFIX).chain(LEGACY_PREFIXES.iter().copied()) {
             for retired in ["SIDECAR_PORT", "SIDECAR_TOKEN"] {
                 cmd.env_remove(format!("{prefix}{retired}"));
             }
@@ -470,12 +480,12 @@ impl EngineLink {
         // so a default chosen here would save a document naming a blob the app never held.
         // An explicit FUNDACAD_BLOB_DIR wins.
         if appenv("BLOB_DIR").is_none() {
-            cmd.env("FUNDACAD_BLOB_DIR", crate::app_session::app_data_dir().join("blobs"));
+            cmd.env("FUNDACAD_BLOB_DIR", app_session::app_data_dir().join("blobs"));
         }
         // The app's installed plugins, as the app tells its own worker, so a
         // private engine runs the same plugin geometry the window does.
         if appenv("PLUGIN_DIR").is_none() {
-            let plugins = crate::app_session::app_data_dir().join("plugins");
+            let plugins = app_session::app_data_dir().join("plugins");
             if plugins.is_dir() {
                 cmd.env("FUNDACAD_PLUGIN_DIR", plugins);
             }
@@ -500,11 +510,13 @@ impl EngineLink {
         if let Some(pid) = child.id() {
             self.job.adopt(pid);
         }
-        let stdout = child.stdout.take().expect("piped");
+        let Some(stdout) = child.stdout.take() else {
+            return Err(io::Error::other("engine stdout was not piped"));
+        };
         let mut lines = BufReader::new(stdout).lines();
         // The engine prints LISTENING only once it serves;
         // a merely bound port would let the first request race the accept loop.
-        let ready = tokio::time::timeout(START_TIMEOUT, async {
+        let ready = tokio_time::timeout(START_TIMEOUT, async {
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.starts_with("LISTENING") {
                     return true;
@@ -525,7 +537,7 @@ impl EngineLink {
             }
             Ok(false) => {
                 // Its stdout closes as it exits, so the status follows shortly.
-                let code = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(Result::ok);
+                let code = tokio_time::timeout(Duration::from_secs(5), child.wait()).await.ok().and_then(Result::ok);
                 let _ = child.kill().await;
                 if code.and_then(|c| c.code()) == Some(ENGINE_EXIT_PORT_IN_USE) {
                     let taken = format!("port {} was taken before the geometry engine bound it", self.port());
@@ -560,8 +572,10 @@ impl EngineLink {
                 self.start(&mut state).await?;
                 state.socket = Some(Socket::connect(self.port(), &self.token).await?);
             }
-            let socket = state.socket.as_mut().expect("just connected");
-            let sent = tokio::time::timeout(CALL_TIMEOUT, socket.request_meshed(&req_id, &request)).await;
+            let Some(socket) = state.socket.as_mut() else {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "engine socket was not connected"));
+            };
+            let sent = tokio_time::timeout(CALL_TIMEOUT, socket.request_meshed(&req_id, &request)).await;
             match sent {
                 Ok(Ok(reply)) => return Ok(reply),
                 Ok(Err(e)) => {
@@ -607,7 +621,7 @@ impl EngineLink {
         }
         if let Some(mut child) = state.child.take() {
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+            let _ = tokio_time::timeout(Duration::from_secs(10), child.wait()).await;
         }
         #[cfg(windows)]
         self.job.close();
@@ -684,14 +698,14 @@ pub mod job {
                 if job.is_null() {
                     return;
                 }
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 let ok = unsafe {
                     SetInformationJobObject(
                         job,
                         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                         std::ptr::addr_of!(info).cast(),
-                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                        mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                     )
                 };
                 if ok == 0 {

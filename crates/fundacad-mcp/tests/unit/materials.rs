@@ -30,7 +30,7 @@ fn normalizes_like_the_app_in_the_same_key_order() {
     let v = vectors();
     for c in cases(&v, "normalize") {
         let index = c["index"].as_u64().unwrap_or(0) as usize;
-        let got = normalize_material(&c["raw"], index).map(Value::Object).unwrap_or(Value::Null);
+        let got = normalize_material(&c["raw"], index).map_or(Value::Null, Value::Object);
         assert_eq!(serde_json::to_string(&got).unwrap(), serde_json::to_string(&c["out"]).unwrap(), "{}", c["name"]);
     }
 }
@@ -39,7 +39,7 @@ fn normalizes_like_the_app_in_the_same_key_order() {
 fn reads_hex_slugs_and_names_like_the_app() {
     let v = vectors();
     for c in cases(&v, "hex") {
-        assert_eq!(as_hex(&c["raw"]).map(Value::from).unwrap_or(Value::Null), c["out"], "{}", c["raw"]);
+        assert_eq!(as_hex(&c["raw"]).map_or(Value::Null, Value::from), c["out"], "{}", c["raw"]);
     }
     for c in cases(&v, "slug") {
         assert_eq!(slug_id(c["name"].as_str().unwrap()), c["id"].as_str().unwrap(), "{}", c["name"]);

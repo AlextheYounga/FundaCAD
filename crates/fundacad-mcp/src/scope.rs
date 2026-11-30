@@ -4,7 +4,12 @@
 //! mode (`--allow-path`, FUNDACAD_MCP_ALLOW_PATHS, FUNDACAD_MCP_STRICT=1) keeps to given folders and the document's.
 //! Checked at the tool's entry, so a symlink swapped in before the write, or a hard link, is not caught.
 
+use crate::app_session;
+use crate::docfile;
+use crate::link;
+use std::env as std_env;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,18 +40,17 @@ pub const ALLOW_ENV: &str = "FUNDACAD_MCP_ALLOW_PATHS";
 impl PathScope {
     /// The second half is one line per refused folder, for the log.
     pub fn for_server(args: impl IntoIterator<Item = OsString>) -> (PathScope, Vec<String>) {
-        let app =
-            vec![std::env::temp_dir(), crate::app_session::app_data_dir().join("recovery"), crate::docfile::blob_dir()];
-        let env = crate::link::appenv("MCP_ALLOW_PATHS").map(OsString::from);
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
+        let app = vec![std_env::temp_dir(), app_session::app_data_dir().join("recovery"), docfile::blob_dir()];
+        let env = link::appenv("MCP_ALLOW_PATHS").map(OsString::from);
+        let home = std_env::var_os("USERPROFILE")
+            .or_else(|| std_env::var_os("HOME"))
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
         let allowed = allowed_paths(args, env);
         let places = kept_out_places(home.as_deref());
         // Decided before any folder is dropped, so `--allow-path ~` alone
         // still keeps to the app's folders and the refusal says why.
-        let (scope, refused) = if strict(&allowed, crate::link::appenv("MCP_STRICT")) {
+        let (scope, refused) = if strict(&allowed, link::appenv("MCP_STRICT")) {
             PathScope::new(app, allowed, home)
         } else {
             PathScope::open(app, home)
@@ -249,11 +253,11 @@ impl PathScope {
 pub fn kept_out_places(home: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
     const DATA: &str = "the app's own data folder";
     const LOGIN: &str = "a folder whose files run at login";
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env = |k: &str| std_env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let startup: PathBuf = ["Microsoft", "Windows", "Start Menu", "Programs", "Startup"].iter().collect();
     let roaming = env("APPDATA").or_else(|| home.map(|h| h.join("AppData").join("Roaming")));
     let config = env("XDG_CONFIG_HOME").or_else(|| home.map(|h| h.join(".config")));
-    let mut out = vec![(crate::app_session::app_data_dir(), DATA)];
+    let mut out = vec![(app_session::app_data_dir(), DATA)];
     out.extend(roaming.map(|r| (r.join(&startup), LOGIN)));
     out.extend(env("ProgramData").map(|p| (p.join(&startup), LOGIN)));
     if let Some(c) = config {
@@ -288,7 +292,7 @@ pub fn allowed_paths(args: impl IntoIterator<Item = OsString>, env: Option<OsStr
         }
     }
     if let Some(env) = env {
-        out.extend(std::env::split_paths(&env).filter(|p| !p.as_os_str().is_empty()));
+        out.extend(std_env::split_paths(&env).filter(|p| !p.as_os_str().is_empty()));
     }
     out
 }
@@ -365,12 +369,12 @@ pub fn canonical(path: &Path) -> Option<PathBuf> {
     let mut rest: Vec<OsString> = Vec::new();
     let mut cur = path.to_path_buf();
     loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
+        if let Ok(c) = fs::canonicalize(&cur) {
             let mut out = plain(c);
             out.extend(rest.iter().rev());
             return Some(out);
         }
-        if std::fs::symlink_metadata(&cur).is_ok() {
+        if fs::symlink_metadata(&cur).is_ok() {
             return None;
         }
         match (cur.file_name(), cur.parent()) {
@@ -400,7 +404,7 @@ pub fn abspath(path: &str) -> PathBuf {
     if p.is_absolute() {
         normalise(p)
     } else {
-        normalise(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p))
+        normalise(&std_env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p))
     }
 }
 

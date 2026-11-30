@@ -4,26 +4,33 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::schema;
+use crate::shortcuts;
 use fundacad_core::body_ids::{forget_feature, join_went_stale};
-use fundacad_core::params::{eval_node, is_reserved_name, parse_expr, refs_of, Expr};
-use fundacad_core::schema::Feature;
+use fundacad_core::params as fundacad_core_params;
+use fundacad_core::schema as fundacad_core_schema;
+use fundacad_core_params::{eval_node, is_reserved_name, parse_expr, refs_of, Expr};
+use fundacad_core_schema::Feature;
+use num_traits::ToPrimitive;
 use serde_json::{json, Map, Value};
+use std::error;
+use std::fmt as std_fmt;
 
 pub type Doc = Map<String, Value>;
 
-pub const FORMAT_VERSION: i64 = fundacad_core::schema::DOCUMENT_VERSION as i64;
+pub const FORMAT_VERSION: i64 = fundacad_core_schema::DOCUMENT_VERSION as i64;
 
 /// An edit that would leave the document unbuildable, refused before anything is written.
 #[derive(Debug, Clone)]
 pub struct DocumentError(pub String);
 
-impl std::fmt::Display for DocumentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl std_fmt::Display for DocumentError {
+    fn fmt(&self, f: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for DocumentError {}
+impl error::Error for DocumentError {}
 
 fn err<T>(message: impl Into<String>) -> Result<T, DocumentError> {
     Err(DocumentError(message.into()))
@@ -45,7 +52,7 @@ pub fn unknown_feature_types(doc: &Doc) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
     for f in features(doc) {
         let Some(t) = f.get("type").and_then(Value::as_str) else { continue };
-        if Feature::is_core_type(t) || crate::schema::features().contains_key(t) {
+        if Feature::is_core_type(t) || schema::features().contains_key(t) {
             continue;
         }
         match out.iter_mut().find(|(n, _)| n == t) {
@@ -133,7 +140,11 @@ pub fn features(doc: &Doc) -> &[Value] {
 }
 
 fn features_mut(doc: &mut Doc) -> &mut Vec<Value> {
-    doc.entry("features").or_insert_with(|| json!([])).as_array_mut().expect("features is a list")
+    let features = doc.entry("features").or_insert_with(|| json!([]));
+    if !features.is_array() {
+        *features = json!([]);
+    }
+    features.as_array_mut().unwrap_or_else(|| unreachable!())
 }
 
 pub fn feature_ids(doc: &Doc) -> Vec<String> {
@@ -220,7 +231,7 @@ pub fn add_feature_noted(
     if kind.is_empty() {
         return err("a feature needs a `type`");
     }
-    if !crate::schema::features().contains_key(kind) {
+    if !schema::features().contains_key(kind) {
         return err(format!("unknown feature type: {kind}"));
     }
     let mut f = obj.clone();
@@ -242,7 +253,7 @@ pub fn add_feature_noted(
         }
     };
     canonical_mirror(&mut f);
-    let notes = match crate::shortcuts::expand(&mut f, Some(&[])) {
+    let notes = match shortcuts::expand(&mut f, Some(&[])) {
         Ok(n) => n,
         Err(msg) => return err(msg),
     };
@@ -255,11 +266,10 @@ pub fn add_feature_noted(
     let f = Value::Object(f);
     forget_stale_join(doc, None, &f);
     let feats = features_mut(doc);
-    match at {
-        Some(at) if (at as usize) < feats.len() => {
-            feats.insert(at.max(0) as usize, f);
-        }
-        _ => feats.push(f),
+    if let Some(index) = at.and_then(|index| usize::try_from(index).ok()).filter(|index| *index < feats.len()) {
+        feats.insert(index, f);
+    } else {
+        feats.push(f);
     }
     Ok((fid, notes))
 }
@@ -358,7 +368,7 @@ pub fn update_feature_noted(
     // and editing another field must not refuse over them.
     let fresh = |k: &str| replace || sent.contains(k);
     let kept = existing.get("entities").and_then(Value::as_array).cloned().unwrap_or_default();
-    let notes = match crate::shortcuts::expand(&mut out, fresh("entities").then_some(kept.as_slice())) {
+    let notes = match shortcuts::expand(&mut out, fresh("entities").then_some(kept.as_slice())) {
         Ok(n) => n,
         Err(msg) => return err(msg),
     };
@@ -403,7 +413,7 @@ fn rebind_edited_fields(
     existing: &Value,
     out: &mut Map<String, Value>,
 ) -> (Vec<(String, String, String)>, Vec<String>) {
-    use fundacad_core::params::targets::{feature_target, feature_target_resolves, field_holder_mut, read_field};
+    use fundacad_core_params::targets::{feature_target, feature_target_resolves, field_holder_mut, read_field};
     let mut rebound = Vec::new();
     let mut notes = Vec::new();
     let Some(was) = existing.as_object() else {
@@ -512,7 +522,7 @@ fn unread_fields_message(kind: &str, f: &Map<String, Value>, pick: impl Fn(&str)
     if unread.is_empty() {
         return None;
     }
-    let known: Vec<String> = crate::schema::features()
+    let known: Vec<String> = schema::features()
         .get(kind)
         .and_then(|t| t.get("fields"))
         .and_then(Value::as_object)
@@ -570,8 +580,7 @@ fn missing_field(error: &str) -> Option<String> {
 
 /// A plugin feature's fields the schema documents without `optional`.
 fn documented_missing_fields(kind: &str, f: &Map<String, Value>) -> Vec<String> {
-    let Some(fields) = crate::schema::features().get(kind).and_then(|t| t.get("fields")).and_then(Value::as_object)
-    else {
+    let Some(fields) = schema::features().get(kind).and_then(|t| t.get("fields")).and_then(Value::as_object) else {
         return Vec::new();
     };
     fields
@@ -620,7 +629,8 @@ pub fn move_feature(doc: &mut Doc, fid: &str, to: i64) -> Result<Value, Document
     };
     let feats = features_mut(doc);
     let f = feats.remove(i);
-    let at = to.clamp(0, feats.len() as i64) as usize;
+    let max_index = i64::try_from(feats.len()).unwrap_or(i64::MAX);
+    let at = usize::try_from(to.clamp(0, max_index)).unwrap_or(usize::MAX);
     feats.insert(at, f.clone());
     Ok(f)
 }
@@ -644,7 +654,11 @@ fn py_repr(v: &Value) -> String {
 const PANEL_KEYS: &[&str] = &["control", "group", "hidden"];
 
 fn param_defs_mut(doc: &mut Doc) -> &mut Map<String, Value> {
-    doc.entry("paramDefs").or_insert_with(|| json!({})).as_object_mut().expect("paramDefs is an object")
+    let definitions = doc.entry("paramDefs").or_insert_with(|| json!({}));
+    if !definitions.is_object() {
+        *definitions = json!({});
+    }
+    definitions.as_object_mut().unwrap_or_else(|| unreachable!())
 }
 
 pub(crate) fn replace_feature(doc: &mut Doc, i: usize, f: Value) {
@@ -662,15 +676,20 @@ pub fn param_defs(doc: &Doc) -> Map<String, Value> {
     doc.get("paramDefs").and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
+pub struct ParameterOptions<'a> {
+    pub unit: &'a str,
+    pub comment: Option<&'a str>,
+}
+
 /// Recomputes the whole table. `expr` is stored as written, since storing 12.5 where `hub_d/2` was meant
 /// severs the link the moment hub_d changes.
 pub fn set_parameter(
     doc: &mut Doc,
     name: &str,
     expr: &Value,
-    unit: &str,
-    comment: Option<&str>,
+    options: ParameterOptions<'_>,
 ) -> Result<Value, DocumentError> {
+    let ParameterOptions { unit, comment } = options;
     if !is_id(name) {
         return err(format!("bad parameter name '{name}'"));
     }
@@ -722,7 +741,7 @@ fn expr_text(expr: &Value) -> String {
     match expr {
         Value::String(s) => s.clone(),
         Value::Number(n) => match n.as_f64() {
-            Some(f) if f.fract() == 0.0 && f.abs() < 1e16 => format!("{}", f as i64),
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e16 => format!("{}", f.to_i64().unwrap_or_default()),
             Some(f) => format!("{f}"),
             None => n.to_string(),
         },
@@ -820,10 +839,10 @@ fn forget_dangling_bindings(doc: &mut Doc) -> Vec<String> {
         defs.values().flat_map(|d| safe_refs(d.get("expr"))).filter(|r| defs.contains_key(r)).collect();
     let mut kept = Vec::new();
     for (name, d) in &defs {
-        let Some((feature, field)) = fundacad_core::params::targets::feature_target(d) else {
+        let Some((feature, field)) = fundacad_core_params::targets::feature_target(d) else {
             continue;
         };
-        if fundacad_core::params::targets::feature_target_resolves(features(doc), feature, field) {
+        if fundacad_core_params::targets::feature_target_resolves(features(doc), feature, field) {
             continue;
         }
         if used.contains(name) {
@@ -837,7 +856,7 @@ fn forget_dangling_bindings(doc: &mut Doc) -> Vec<String> {
 
 struct Table(BTreeMap<String, f64>);
 
-impl fundacad_core::params::Scope for Table {
+impl fundacad_core_params::Scope for Table {
     fn get(&self, name: &str) -> Option<f64> {
         self.0.get(name).copied()
     }
@@ -871,10 +890,14 @@ pub fn recompute_parameters(doc: &mut Doc) -> BTreeMap<String, String> {
     while !pending.is_empty() {
         let mut progressed = false;
         for name in pending.iter().cloned().collect::<Vec<_>>() {
-            let node = nodes[&name].as_ref().expect("pending nodes parsed");
+            let Some(node) = nodes.get(&name).and_then(Option::as_ref) else {
+                pending.remove(&name);
+                progressed = true;
+                break;
+            };
             if !refs_of(node)
                 .iter()
-                .all(|r| cache.0.contains_key(r) || fundacad_core::params::parse::constant(r).is_some())
+                .all(|r| cache.0.contains_key(r) || fundacad_core_params::parse::constant(r).is_some())
             {
                 continue;
             }
@@ -896,10 +919,10 @@ pub fn recompute_parameters(doc: &mut Doc) -> BTreeMap<String, String> {
         }
         if !progressed {
             for name in &pending {
-                let node = nodes[name].as_ref().expect("pending nodes parsed");
+                let Some(node) = nodes.get(name).and_then(Option::as_ref) else { continue };
                 let unknown: BTreeSet<String> = refs_of(node)
                     .into_iter()
-                    .filter(|r| !defs.contains_key(r) && fundacad_core::params::parse::constant(r).is_none())
+                    .filter(|r| !defs.contains_key(r) && fundacad_core_params::parse::constant(r).is_none())
                     .collect();
                 issues.insert(
                     name.clone(),
@@ -931,7 +954,7 @@ pub fn recompute_parameters(doc: &mut Doc) -> BTreeMap<String, String> {
     }
     // A field the app has bound moves only by this write; without it a parameter edit or an interference sweep
     // rebuilds the pose the app last saved.
-    fundacad_core::params::targets::write_targets(doc);
+    fundacad_core_params::targets::write_targets(doc);
     for name in dangling {
         issues.entry(name).or_insert_with(|| DANGLING.into());
     }
@@ -995,11 +1018,7 @@ const NOT_NUMERIC: &[&str] = &[
 /// The schema decides per type by whether the field's doc says `Num` (`size` is "M3" on a hole and mm
 /// on an elephantFootChamfer); only an undocumented field falls back to `NOT_NUMERIC`.
 fn holds_text(kind: &str, field: &str) -> bool {
-    match crate::schema::features()
-        .get(kind)
-        .and_then(|t| t.get("fields"))
-        .and_then(|f| f.get(field))
-        .and_then(Value::as_str)
+    match schema::features().get(kind).and_then(|t| t.get("fields")).and_then(|f| f.get(field)).and_then(Value::as_str)
     {
         Some(doc) => !doc.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "Num"),
         None => NOT_NUMERIC.contains(&field),

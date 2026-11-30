@@ -9,9 +9,11 @@ use rmcp::model::{CallToolResult, JsonObject};
 use rmcp::{tool, tool_router, ErrorData as McpError};
 use serde_json::{json, Map, Value};
 
+use crate::guide;
 use crate::link::{mode_from_env, EngineLink, Mode};
 use crate::live::{LiveLink, STILL_STARTING};
 use crate::server::{failure, text, FundaCad};
+use tokio::time as tokio_time;
 
 pub const GUIDE_TOOLS: &[&str] = &["guide_highlight", "guide_wait", "guide_clear"];
 
@@ -184,7 +186,7 @@ impl FundaCad {
             if Instant::now() >= until {
                 return Err(failure(OLD_WINDOW));
             }
-            tokio::time::sleep(ACK_POLL).await;
+            tokio_time::sleep(ACK_POLL).await;
         }
     }
 }
@@ -218,7 +220,7 @@ impl FundaCad {
         name = "guide_highlight",
         description = "Guide mode: show the user one step in their open FundaCAD window, a pulsing ring on a control (ui), a model area (model) or a part of the view (region), with your caption and Next and Stop buttons. Give exactly one of ui, model or region. Then guide_wait for the user. Needs the window to share its document; refuses in standalone mode.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        input_schema = crate::guide::guide_highlight_schema()
+        input_schema = guide::guide_highlight_schema()
     )]
     pub async fn t_guide_highlight(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         let targets: Vec<&str> = ["ui", "model", "region"].into_iter().filter(|k| args.contains_key(*k)).collect();
@@ -250,7 +252,7 @@ impl FundaCad {
         name = "guide_wait",
         description = "Guide mode: wait for the user after guide_highlight, until they press Next, start a tool, add a feature, select something or type a value. One line says what happened, or that they pressed Stop, which clears the guide. Holds this conversation's tool calls for up to timeout_s (default 60, at most 120).",
         annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
-        input_schema = crate::guide::guide_wait_schema()
+        input_schema = guide::guide_wait_schema()
     )]
     pub async fn t_guide_wait(&self, args: JsonObject) -> Result<CallToolResult, McpError> {
         let until = match args.get("until") {
@@ -292,7 +294,7 @@ impl FundaCad {
                 let what = if up { "the step is still up" } else { "and no step is on screen" };
                 return Ok(text(format!("nothing happened in {timeout} s, {what}")));
             }
-            tokio::time::sleep(WAIT_POLL).await;
+            tokio_time::sleep(WAIT_POLL).await;
             guide = match self.guide_call(&link, &name, None).await {
                 Ok(res) => res["guide"].clone(),
                 Err(out) => return Ok(out),
@@ -304,7 +306,7 @@ impl FundaCad {
         name = "guide_clear",
         description = "Guide mode: take the ring and caption off the user's window, at the end of a guide.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false),
-        input_schema = crate::guide::guide_clear_schema()
+        input_schema = guide::guide_clear_schema()
     )]
     pub async fn t_guide_clear(&self, _args: JsonObject) -> Result<CallToolResult, McpError> {
         Ok(match self.guide_send(json!({"kind": "clear"})).await {

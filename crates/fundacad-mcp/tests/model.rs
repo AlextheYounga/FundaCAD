@@ -197,9 +197,10 @@ fn a_mirror_that_names_bodies_writes_its_plane_as_a_name_object() {
 #[test]
 fn a_parameter_table_evaluates_in_dependency_order() {
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "hub_d", &json!(54), "mm", None).unwrap();
-    m::set_parameter(&mut d, "wall", &json!(2.4), "mm", None).unwrap();
-    m::set_parameter(&mut d, "hub_r", &json!("hub_d/2 - wall"), "mm", None).unwrap();
+    m::set_parameter(&mut d, "hub_d", &json!(54), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "wall", &json!(2.4), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "hub_r", &json!("hub_d/2 - wall"), m::ParameterOptions { unit: "mm", comment: None })
+        .unwrap();
     assert_eq!(params(&d), json!({"hub_d": 54.0, "hub_r": 24.6, "wall": 2.4}));
 }
 
@@ -209,9 +210,9 @@ fn the_derived_cache_is_rewritten_when_a_dependency_changes() {
     // dependent left at its old number is a document that builds at a dimension
     // nobody asked for.
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "hub_d", &json!(54), "mm", None).unwrap();
-    m::set_parameter(&mut d, "hub_r", &json!("hub_d/2"), "mm", None).unwrap();
-    m::set_parameter(&mut d, "hub_d", &json!(60), "mm", None).unwrap();
+    m::set_parameter(&mut d, "hub_d", &json!(54), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "hub_r", &json!("hub_d/2"), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "hub_d", &json!(60), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(params(&d)["hub_r"], json!(30.0));
     assert_eq!(m::param_defs(&d)["hub_r"]["expr"], json!("hub_d/2"), "the expression must survive the edit");
 }
@@ -219,9 +220,9 @@ fn the_derived_cache_is_rewritten_when_a_dependency_changes() {
 #[test]
 fn a_bad_definition_is_refused_and_leaves_the_table_as_it_was() {
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "a", &json!(3), "mm", None).unwrap();
+    m::set_parameter(&mut d, "a", &json!(3), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     let before = params(&d);
-    let out = m::set_parameter(&mut d, "b", &json!("a + nope"), "mm", None);
+    let out = m::set_parameter(&mut d, "b", &json!("a + nope"), m::ParameterOptions { unit: "mm", comment: None });
     assert!(out.is_err(), "an expression naming nothing was accepted");
     assert!(!m::param_defs(&d).contains_key("b"), "the refused definition was left behind");
     assert_eq!(params(&d), before);
@@ -249,8 +250,8 @@ fn a_cycle_in_a_loaded_file_is_named_rather_than_looped_on() {
 #[test]
 fn a_parameter_still_in_use_cannot_be_removed() {
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "a", &json!(3), "mm", None).unwrap();
-    m::set_parameter(&mut d, "b", &json!("a * 2"), "mm", None).unwrap();
+    m::set_parameter(&mut d, "a", &json!(3), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "b", &json!("a * 2"), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     let out = m::remove_parameter(&mut d, "a");
     let Err(e) = out else {
         panic!("a parameter with a dependent was removed");
@@ -264,7 +265,7 @@ fn redefining_a_parameter_keeps_how_the_panel_shows_it() {
     // The app's parameters panel stores a control, a group and a hidden flag on the definition;
     // changing the VALUE must not strip them, or the slider turns back into a text box.
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "rings", &json!(22), "count", None).unwrap();
+    m::set_parameter(&mut d, "rings", &json!(22), m::ParameterOptions { unit: "count", comment: None }).unwrap();
     {
         let defs = d.get_mut("paramDefs").unwrap().as_object_mut().unwrap();
         let rings = defs.get_mut("rings").unwrap().as_object_mut().unwrap();
@@ -272,7 +273,7 @@ fn redefining_a_parameter_keeps_how_the_panel_shows_it() {
         rings.insert("group".into(), json!("g1"));
         rings.insert("hidden".into(), json!(true));
     }
-    m::set_parameter(&mut d, "rings", &json!(30), "count", None).unwrap();
+    m::set_parameter(&mut d, "rings", &json!(30), m::ParameterOptions { unit: "count", comment: None }).unwrap();
     let kept = m::param_defs(&d)["rings"].clone();
     assert_eq!(kept["control"], json!({"kind": "slider", "min": 1, "max": 40}));
     assert_eq!(kept["group"], json!("g1"));
@@ -283,8 +284,8 @@ fn redefining_a_parameter_keeps_how_the_panel_shows_it() {
 #[test]
 fn a_check_blocks_a_removal_and_a_configuration_entry_goes_with_it() {
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "gap", &json!(0.5), "mm", None).unwrap();
-    m::set_parameter(&mut d, "rings", &json!(22), "count", None).unwrap();
+    m::set_parameter(&mut d, "gap", &json!(0.5), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
+    m::set_parameter(&mut d, "rings", &json!(22), m::ParameterOptions { unit: "count", comment: None }).unwrap();
     d.insert(
         "paramExtras".into(),
         json!({
@@ -307,7 +308,7 @@ fn a_reserved_name_is_refused() {
     let mut d = m::new_document();
     for name in ["sin", "mm", "PI"] {
         assert!(
-            m::set_parameter(&mut d, name, &json!(1), "mm", None).is_err(),
+            m::set_parameter(&mut d, name, &json!(1), m::ParameterOptions { unit: "mm", comment: None }).is_err(),
             "{name} was accepted as a parameter name"
         );
     }
@@ -343,7 +344,7 @@ fn a_joint_the_app_bound_to_a_parameter_moves_when_the_parameter_does() {
                       "target": {"kind": "feature", "feature": "j", "field": "moving"}}}),
     );
 
-    m::set_parameter(&mut d, "press", &json!(75), "deg", None).unwrap();
+    m::set_parameter(&mut d, "press", &json!(75), m::ParameterOptions { unit: "deg", comment: None }).unwrap();
     assert_eq!(field(&d, "j", "angle"), json!(75));
     assert_eq!(field(&d, "j", "offset"), json!(2), "a field nothing targets moved");
     assert_eq!(field(&d, "j", "moving"), json!("body2"), "a target naming a field the joint does not list was written");
@@ -368,7 +369,7 @@ fn a_target_path_names_a_list_entry_by_its_id() {
                "d2": {"expr": "size", "value": 3, "unit": "count",
                       "target": {"kind": "feature", "feature": "o1", "field": "nodes.n9.sx"}}}),
     );
-    m::set_parameter(&mut d, "size", &json!(4.5), "mm", None).unwrap();
+    m::set_parameter(&mut d, "size", &json!(4.5), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(field(&d, "o1", "nodes"), json!([{"id": "n2", "x": 10, "sx": 9}, {"id": "n1", "x": 0, "sx": 5}]));
     assert_eq!(field(&d, "o1", "blend"), json!(1));
 }
@@ -391,11 +392,11 @@ fn redefining_the_bound_parameter_itself_keeps_its_target() {
     // A sweep sets the parameter it is given, and that may be the one holding
     // the target, an app-made dN or a name typed into the field as `crank=30`.
     let mut d = bound_cylinder();
-    m::set_parameter(&mut d, "d1", &json!("r * 2"), "mm", None).unwrap();
+    m::set_parameter(&mut d, "d1", &json!("r * 2"), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(10));
-    m::set_parameter(&mut d, "r", &json!(3), "mm", None).unwrap();
+    m::set_parameter(&mut d, "r", &json!(3), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(6), "the field stopped following r");
-    m::set_parameter(&mut d, "d1", &json!(25), "mm", None).unwrap();
+    m::set_parameter(&mut d, "d1", &json!(25), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(25));
     assert_eq!(m::param_defs(&d)["d1"]["target"], json!({"kind": "feature", "feature": "cy1", "field": "radius"}));
 }
@@ -414,12 +415,12 @@ fn a_binding_goes_with_its_feature_and_never_reaches_one_reusing_the_id() {
 #[test]
 fn a_binding_another_parameter_uses_is_kept_and_named_when_its_feature_goes() {
     let mut d = bound_cylinder();
-    m::set_parameter(&mut d, "wall", &json!("d1 / 5"), "mm", None).unwrap();
+    m::set_parameter(&mut d, "wall", &json!("d1 / 5"), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     m::remove_feature(&mut d, "cy1").unwrap();
     assert!(m::param_defs(&d).contains_key("d1"));
     assert_eq!(m::validate(&mut d), ["parameter d1: its dimension or feature no longer exists"]);
     // Still a parameter to redefine, which a sweep over it does.
-    m::set_parameter(&mut d, "d1", &json!(10), "mm", None).unwrap();
+    m::set_parameter(&mut d, "d1", &json!(10), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(params(&d)["wall"], json!(2.0));
 }
 
@@ -435,13 +436,13 @@ fn an_edit_to_a_bound_field_becomes_what_its_parameter_says() {
 
     // A name or an expression goes into the parameter the same way, and the
     // field holds its number.
-    m::set_parameter(&mut d, "other", &json!(33), "mm", None).unwrap();
+    m::set_parameter(&mut d, "other", &json!(33), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     m::update_feature(&mut d, "cy1", &json!({"radius": "other"}), false).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(33));
     m::update_feature(&mut d, "cy1", &json!({"radius": "r + 1"}), false).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(6));
     assert_eq!(m::validate(&mut d), Vec::<String>::new());
-    m::set_parameter(&mut d, "r", &json!(9), "mm", None).unwrap();
+    m::set_parameter(&mut d, "r", &json!(9), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(field(&d, "cy1", "radius"), json!(10));
 
     // Sending back the value the field holds is not an edit.
@@ -501,7 +502,7 @@ fn a_correct_document_reports_nothing() {
     // The control. A validator that flagged something on a healthy document
     // would be noise an agent learns to ignore.
     let mut d = m::new_document();
-    m::set_parameter(&mut d, "h", &json!(12), "mm", None).unwrap();
+    m::set_parameter(&mut d, "h", &json!(12), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     m::add_feature(
         &mut d,
         &json!({"id": "sk1", "type": "sketch", "plane": "XY",
@@ -526,7 +527,7 @@ fn a_string_in_a_numeric_field_must_name_a_parameter() {
         .unwrap();
     let problems = m::validate(&mut d);
     assert!(problems.iter().any(|p| p.contains("wide")), "{problems:?}");
-    m::set_parameter(&mut d, "wide", &json!(40), "mm", None).unwrap();
+    m::set_parameter(&mut d, "wide", &json!(40), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(m::validate(&mut d), Vec::<String>::new());
 }
 
@@ -647,7 +648,7 @@ fn a_press_pull_label_that_contradicts_its_sign_is_named() {
         push("deeper", json!(-5.85), "cut"),
         push("taller", json!(2), "join"),
     ]);
-    m::set_parameter(&mut d, "depth", &json!(-3), "mm", None).unwrap();
+    m::set_parameter(&mut d, "depth", &json!(-3), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     m::add_feature(&mut d, &push("named", json!("depth"), "cut"), None).unwrap();
     assert_eq!(m::validate(&mut d), Vec::<String>::new());
 
@@ -702,8 +703,8 @@ fn a_field_is_text_or_a_number_by_its_own_type_not_by_its_name() {
     assert!(problems.iter().any(|p| p.contains("f1: profile") && p.contains("'soft'")), "{problems:?}");
     assert!(problems.iter().any(|p| p.contains("ef1: size") && p.contains("'squish'")), "{problems:?}");
 
-    m::set_parameter(&mut d, "soft", &json!(0.5), "", None).unwrap();
-    m::set_parameter(&mut d, "squish", &json!(0.4), "mm", None).unwrap();
+    m::set_parameter(&mut d, "soft", &json!(0.5), m::ParameterOptions { unit: "", comment: None }).unwrap();
+    m::set_parameter(&mut d, "squish", &json!(0.4), m::ParameterOptions { unit: "mm", comment: None }).unwrap();
     assert_eq!(m::validate(&mut d), Vec::<String>::new());
     // And a parameter a fillet's profile uses is a parameter in use.
     assert!(m::remove_parameter(&mut d, "soft").is_err());
@@ -797,7 +798,7 @@ fn a_document_set_over_this_one_forgets_the_records_of_a_feature_that_became_a_j
         ]),
     );
     let ids = json!({"bx:0": "body1", "rv:0": "body3", "keep:0": "body1", "old:0": "body4"});
-    before.insert("bodyIds".into(), ids.clone());
+    before.insert("bodyIds".into(), ids);
 
     let mut after = before.clone();
     after["features"][1]["operation"] = json!("join");

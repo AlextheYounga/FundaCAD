@@ -214,11 +214,23 @@ fn a_funda_longer_than_the_app_opens_is_not_written() {
     std::fs::remove_file(&path).unwrap();
 
     for cap in [len - 1, data.len() as u64] {
-        let refused = docfile::write_within(&path, &doc(&d), Some(&empty), &fetched, cap);
+        let refused = docfile::write_within(
+            &path,
+            &doc(&d),
+            docfile::WriteOptions { root: Some(&empty), fetched: &fetched, max_text: cap },
+        );
         assert!(refused.is_err_and(|e| e.0.contains(".fundab")), "cap {cap}");
         assert!(!path.exists(), "cap {cap}");
     }
-    assert_eq!(docfile::write_within(&path, &doc(&d), Some(&empty), &fetched, len).unwrap(), 1);
+    assert_eq!(
+        docfile::write_within(
+            &path,
+            &doc(&d),
+            docfile::WriteOptions { root: Some(&empty), fetched: &fetched, max_text: len },
+        )
+        .unwrap(),
+        1
+    );
 }
 
 #[test]

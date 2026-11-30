@@ -2,9 +2,19 @@
 //! one `build` reply of a 666 part assembly took most of 17 GB.
 
 use fundacad_protocol::frame::Buf;
+use num_traits::ToPrimitive;
 use serde_json::{Map, Value};
+use std::mem;
 
 const ARRAYS: [&str; 4] = ["positions", "normals", "indices", "faceIds"];
+
+fn float_to_f32(value: f64) -> f32 {
+    value.to_f32().unwrap_or(if value.is_sign_negative() { f32::NEG_INFINITY } else { f32::INFINITY })
+}
+
+fn float_to_u32(value: f64) -> u32 {
+    value.to_u32().unwrap_or_else(|| if value.is_nan() || value.is_sign_negative() { 0 } else { u32::MAX })
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeshBody {
@@ -38,12 +48,12 @@ fn numbers<T>(v: Option<&Value>, cast: impl Fn(f64) -> T) -> Vec<T> {
 impl MeshBody {
     pub fn from_value(v: &Value) -> MeshBody {
         let mut info = v.as_object().cloned().unwrap_or_default();
-        let positions = numbers(info.get("positions"), |x| x as f32);
-        let indices = numbers(info.get("indices"), |x| x as u32);
-        let face_ids = numbers(info.get("faceIds"), |x| x as u32);
+        let positions = numbers(info.get("positions"), float_to_f32);
+        let indices = numbers(info.get("indices"), float_to_u32);
+        let face_ids = numbers(info.get("faceIds"), float_to_u32);
         let edges = match info.get("edges") {
             Some(Value::Array(list)) => {
-                list.iter().map(|e| numbers(e.get("points").or(Some(e)), |x| x as f32)).collect()
+                list.iter().map(|e| numbers(e.get("points").or(Some(e)), float_to_f32)).collect()
             }
             _ => Vec::new(),
         };
@@ -60,8 +70,8 @@ impl MeshBody {
             _ => Map::new(),
         };
         let mut take = |v: Option<Value>| -> Option<Buf> {
-            let k = v?.get("$buf")?.as_u64()? as usize;
-            bufs.get_mut(k).map(|b| std::mem::replace(b, Buf::U32(Vec::new())))
+            let k = usize::try_from(v?.get("$buf")?.as_u64()?).ok()?;
+            bufs.get_mut(k).map(|b| mem::replace(b, Buf::U32(Vec::new())))
         };
         let floats = |b: Option<Buf>| match b {
             Some(Buf::F32(v)) => v,
@@ -70,7 +80,7 @@ impl MeshBody {
         };
         let ints = |b: Option<Buf>| match b {
             Some(Buf::U32(v)) => v,
-            Some(Buf::F32(v)) => v.into_iter().map(|x| x as u32).collect(),
+            Some(Buf::F32(v)) => v.into_iter().map(|x| float_to_u32(f64::from(x))).collect(),
             None => Vec::new(),
         };
         let positions = floats(take(info.shift_remove("positions")));
@@ -89,7 +99,7 @@ impl MeshBody {
                     at = end;
                 }
             } else if let Value::Array(list) = &packed {
-                edges = list.iter().map(|e| numbers(e.get("points").or(Some(e)), |x| x as f32)).collect();
+                edges = list.iter().map(|e| numbers(e.get("points").or(Some(e)), float_to_f32)).collect();
             }
         }
         MeshBody { info, positions, indices, face_ids, edges }
