@@ -2,6 +2,7 @@
 //! against src/params, so the two evaluators cannot drift apart.
 
 use std::path::Path;
+use std::{error::Error, fs};
 
 use fundacad_core::params::targets::{write_targets, COMMON_NUM_FIELDS, FEATURE_NUM_FIELDS, INT_FIELDS};
 use fundacad_core::params::{
@@ -12,37 +13,44 @@ use fundacad_core::schema::{ParamCheck, ParamDef};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
-fn vectors() -> Value {
+fn vectors() -> Result<Value, Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors/params.json");
-    serde_json::from_str(&std::fs::read_to_string(path).expect("read vectors")).expect("parse vectors")
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-fn scope(v: &Value) -> IndexMap<String, f64> {
-    v.as_object().map(|m| m.iter().map(|(k, x)| (k.clone(), x.as_f64().expect("number"))).collect()).unwrap_or_default()
+fn scope(v: &Value) -> Result<IndexMap<String, f64>, String> {
+    let Some(object) = v.as_object() else { return Ok(IndexMap::new()) };
+    object
+        .iter()
+        .map(|(key, value)| {
+            value.as_f64().map(|number| (key.clone(), number)).ok_or_else(|| format!("{key} is not a number"))
+        })
+        .collect()
 }
 
-fn expected(v: &Value) -> f64 {
-    match v {
+fn expected(v: &Value) -> Option<f64> {
+    Some(match v {
         Value::String(s) if s == "NaN" => f64::NAN,
         Value::String(s) if s == "Infinity" => f64::INFINITY,
         Value::String(s) if s == "-Infinity" => f64::NEG_INFINITY,
-        other => other.as_f64().expect("expected value"),
-    }
+        other => other.as_f64()?,
+    })
 }
 
-fn defs(v: &Value) -> IndexMap<String, ParamDef> {
-    serde_json::from_value(v.clone()).expect("defs")
+fn defs(v: &Value) -> Result<IndexMap<String, ParamDef>, serde_json::Error> {
+    serde_json::from_value(v.clone())
 }
 
 #[test]
 fn evaluation() {
-    let v = vectors();
+    let v = vectors().unwrap();
     let cases = v["eval"].as_array().expect("eval");
     assert!(cases.len() > 50);
     for c in cases {
         let expr = c["expr"].as_str().expect("expr");
-        let got = eval_expr(expr, &scope(&c["values"])).unwrap_or_else(|e| panic!("{expr}: {e}"));
-        let want = expected(&c["expect"]);
+        let scope = scope(&c["values"]).unwrap();
+        let got = eval_expr(expr, &scope).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let want = expected(&c["expect"]).unwrap();
         if want.is_nan() {
             assert!(got.is_nan(), "{expr}: got {got}, want NaN");
         } else if let Some(digits) = c["digits"].as_i64() {
@@ -56,10 +64,11 @@ fn evaluation() {
 
 #[test]
 fn errors() {
-    for c in vectors()["errors"].as_array().expect("errors") {
+    for c in vectors().unwrap()["errors"].as_array().expect("errors") {
         let expr = c["expr"].as_str().expect("expr");
         let want = c["error"].as_str().expect("error");
-        match eval_expr(expr, &scope(&c["values"])) {
+        let scope = scope(&c["values"]).unwrap();
+        match eval_expr(expr, &scope) {
             Ok(v) => panic!("{expr:?}: evaluated to {v}, want an error containing {want:?}"),
             Err(e) => assert!(e.message.contains(want), "{expr:?}: {:?} does not contain {want:?}", e.message),
         }
@@ -68,7 +77,7 @@ fn errors() {
 
 #[test]
 fn references_renames_literals_and_names() {
-    let v = vectors();
+    let v = vectors().unwrap();
     for c in v["refs"].as_array().expect("refs") {
         let mut got = extract_refs(c["expr"].as_str().expect("expr")).expect("parses");
         got.sort();
@@ -97,10 +106,11 @@ fn references_renames_literals_and_names() {
 
 #[test]
 fn table_resolution() {
-    for c in vectors()["recompute"].as_array().expect("recompute") {
+    for c in vectors().unwrap()["recompute"].as_array().expect("recompute") {
         let name = c["name"].as_str().expect("name");
-        let r = resolve(&defs(&c["defs"]));
-        let want = scope(&c["values"]);
+        let definitions = defs(&c["defs"]).unwrap();
+        let r = resolve(&definitions);
+        let want = scope(&c["values"]).unwrap();
         assert_eq!(r.values.len(), want.len(), "{name}");
         for (k, w) in &want {
             assert!(r.values.get(k).is_some_and(|g| g == w), "{name}: {k} = {:?}, want {w}", r.values.get(k));
@@ -116,9 +126,9 @@ fn table_resolution() {
 
 #[test]
 fn validation_and_checks() {
-    let v = vectors();
+    let v = vectors().unwrap();
     for group in v["validate"].as_array().expect("validate") {
-        let table = defs(&group["defs"]);
+        let table = defs(&group["defs"]).unwrap();
         for c in group["cases"].as_array().expect("cases") {
             let expr = c["expr"].as_str().expect("expr");
             let kind = (c["kind"].as_str() == Some("count")).then_some(FieldKind::Count);
@@ -126,7 +136,7 @@ fn validation_and_checks() {
             match (&got, c.get("ok"), c["error"].as_str()) {
                 (Ok(value), Some(ok), _) => assert_eq!(Some(*value), ok.as_f64(), "{expr}"),
                 (Err(e), None, Some(want)) => {
-                    assert!(e.contains(want), "{expr}: {e:?} lacks {want:?}")
+                    assert!(e.contains(want), "{expr}: {e:?} lacks {want:?}");
                 }
                 _ => panic!("{expr}: got {got:?}"),
             }
@@ -134,7 +144,8 @@ fn validation_and_checks() {
     }
     for group in v["checks"].as_array().expect("checks") {
         let checks: Vec<ParamCheck> = serde_json::from_value(group["checks"].clone()).expect("checks");
-        let got = check_results(&defs(&group["defs"]), &checks);
+        let definitions = defs(&group["defs"]).unwrap();
+        let got = check_results(&definitions, &checks);
         for (g, want) in got.iter().zip(group["results"].as_array().expect("results")) {
             assert_eq!(g.ok, want["ok"].as_bool().expect("ok"));
             match (&g.error, want["error"].as_str()) {
@@ -148,9 +159,10 @@ fn validation_and_checks() {
 
 #[test]
 fn feature_targets() {
-    for c in vectors()["targets"].as_array().expect("targets") {
+    for c in vectors().unwrap()["targets"].as_array().expect("targets") {
         let name = c["name"].as_str().expect("name");
-        let r = resolve(&defs(&c["defs"]));
+        let definitions = defs(&c["defs"]).unwrap();
+        let r = resolve(&definitions);
         let mut table = c["defs"].as_object().expect("defs").clone();
         for (k, d) in &mut table {
             d["value"] = json!(r.values[k]);
@@ -173,14 +185,18 @@ fn field_tables() {
         }
     }
     let rows = |r: &[(&str, FieldKind)]| -> Value { r.iter().map(|(f, k)| json!([f, kind(*k)])).collect() };
-    let v = vectors();
+    let v = vectors().unwrap();
     let own: Map<String, Value> = FEATURE_NUM_FIELDS.iter().map(|(t, r)| ((*t).to_owned(), rows(r))).collect();
     assert_eq!(Value::Object(own), v["featureNumFields"]);
     assert_eq!(rows(COMMON_NUM_FIELDS), v["commonNumFields"]);
     let ints: Map<String, Value> = INT_FIELDS
         .iter()
         .map(|(f, min)| {
-            let min = if min.is_finite() { json!(*min as i64) } else { json!("-Infinity") };
+            let min = if min.is_finite() {
+                json!(min.to_string().parse::<i64>().expect("integer minimum"))
+            } else {
+                json!("-Infinity")
+            };
             ((*f).to_owned(), min)
         })
         .collect();

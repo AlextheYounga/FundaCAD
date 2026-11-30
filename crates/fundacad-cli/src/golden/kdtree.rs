@@ -71,8 +71,7 @@ impl KdTree {
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+                .map_or(0, |(i, _)| i);
             heap[at] = (d, idx);
         }
         let delta = q[axis] - p[axis];

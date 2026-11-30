@@ -1,6 +1,7 @@
 //! Edge and face selectors and their fingerprints, `Selector` in `src/types.ts`
 //! (resolved by the Python engine's `geom_select.py`).
 
+use serde::de::{self, DeserializeOwned};
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -58,7 +59,7 @@ pub struct FaceFingerprint {
 /// face selector resolved against the same body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaceRef {
-    Fingerprint(FaceFingerprint),
+    Fingerprint(Box<FaceFingerprint>),
     Selector(Box<Selector>),
 }
 
@@ -67,7 +68,7 @@ impl<'de> Deserialize<'de> for FaceRef {
         use serde::de::Error as _;
         let v = Value::deserialize(d)?;
         if v.get("by").is_none() {
-            return serde_json::from_value(v).map(FaceRef::Fingerprint).map_err(D::Error::custom);
+            return serde_json::from_value(v).map(Box::new).map(FaceRef::Fingerprint).map_err(D::Error::custom);
         }
         let s: Selector = serde_json::from_value(v).map_err(D::Error::custom)?;
         match (&s, s.kind()) {
@@ -142,7 +143,7 @@ pub struct KnownSelector {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant)]
 pub enum Selector {
     Known(KnownSelector),
     /// A `kind`/`by` pair this build does not know (a plugin's `{by: "all"}`
@@ -192,12 +193,12 @@ impl Selector {
     }
 }
 
-fn take<T: serde::de::DeserializeOwned>(m: &mut Extra, key: &str) -> Result<Option<T>, serde_json::Error> {
+fn take<T: DeserializeOwned>(m: &mut Extra, key: &str) -> Result<Option<T>, serde_json::Error> {
     m.shift_remove(key).map(serde_json::from_value).transpose()
 }
 
-fn need<T: serde::de::DeserializeOwned>(m: &mut Extra, key: &str) -> Result<T, serde_json::Error> {
-    take(m, key)?.ok_or_else(|| <serde_json::Error as serde::de::Error>::custom(format!("missing field `{key}`")))
+fn need<T: DeserializeOwned>(m: &mut Extra, key: &str) -> Result<T, serde_json::Error> {
+    take(m, key)?.ok_or_else(|| <serde_json::Error as de::Error>::custom(format!("missing field `{key}`")))
 }
 
 fn parse_known(kind: &str, by: &str, m: &mut Extra) -> Result<Option<SelectorBy>, serde_json::Error> {

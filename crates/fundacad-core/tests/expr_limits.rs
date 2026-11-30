@@ -4,9 +4,13 @@
 use fundacad_core::params::parse::{parse_expr, tokenize, MAX_EXPR_DEPTH, MAX_EXPR_LEN};
 use fundacad_core::params::{eval_expr, refs_of};
 use indexmap::IndexMap;
+use std::thread;
 
 fn refused(src: &str) -> String {
-    parse_expr(src).expect_err("expression should be refused").message
+    match parse_expr(src) {
+        Err(error) => error.message,
+        Ok(_) => "expression should have been refused".to_owned(),
+    }
 }
 
 fn nested(open: &str, inner: &str, close: &str, n: usize) -> String {
@@ -41,7 +45,7 @@ fn a_long_flat_expression_is_refused() {
 
 #[test]
 fn expressions_at_the_limits_parse_and_evaluate_on_a_small_stack() {
-    std::thread::Builder::new()
+    thread::Builder::new()
         .stack_size(1 << 20)
         .spawn(|| {
             let scope: IndexMap<String, f64> = IndexMap::new();

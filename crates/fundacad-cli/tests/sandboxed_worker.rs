@@ -136,7 +136,7 @@ fn the_sandboxed_engine_imports_user_files_and_exports_into_its_own_folder() {
         let r = w.call(json!({"id": format!("e{n}"), "op": "export", "document": two_bodies(), "format": format,
                               "path": text(&path)}));
         assert_eq!(r["ok"], true, "{r}");
-        assert!(std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false), "{format} was not written");
+        assert!(std::fs::metadata(&path).is_ok_and(|m| m.len() > 0), "{format} was not written");
     }
 
     let away = outside.join("part.stl");

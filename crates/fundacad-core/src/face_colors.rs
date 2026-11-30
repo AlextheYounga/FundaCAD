@@ -38,7 +38,7 @@ pub fn encode<S: AsRef<str>>(colors: &[Option<S>]) -> Option<FaceColorRuns> {
 /// JavaScript's `Math.floor(Number(x))` over a JSON value.
 fn js_floor_number(v: Option<&Value>) -> f64 {
     let n = match v {
-        None => f64::NAN,
+        None | Some(Value::Array(_) | Value::Object(_)) => f64::NAN,
         Some(Value::Null) => 0.0,
         Some(Value::Bool(b)) => f64::from(u8::from(*b)),
         Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
@@ -50,7 +50,6 @@ fn js_floor_number(v: Option<&Value>) -> f64 {
                 t.parse().unwrap_or(f64::NAN)
             }
         }
-        Some(Value::Array(_) | Value::Object(_)) => f64::NAN,
     };
     n.floor()
 }
@@ -78,17 +77,17 @@ pub fn decode_value(enc: Option<&Value>, count: usize) -> Vec<Option<String>> {
             continue;
         }
         let hex = if idx >= 0.0 && idx < palette.len() as f64 {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             palette.get(idx as usize).and_then(Value::as_str).map(str::to_owned)
         } else {
             None
         };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let end = if len >= count as f64 { count } else { at.saturating_add(len as usize).min(count) };
         for slot in out.iter_mut().take(end).skip(at) {
             slot.clone_from(&hex);
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let next = at.saturating_add(len.min(usize::MAX as f64) as usize);
         at = next;
         if at >= count {

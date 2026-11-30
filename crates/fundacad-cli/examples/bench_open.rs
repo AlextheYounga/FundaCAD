@@ -83,7 +83,7 @@ fn fresh_dir(tag: &str) -> Scratch {
 }
 
 fn dir_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+    std::fs::read_dir(dir).map_or(0, |r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
 /// A deterministic binary STL: a sphere grid displaced by noise, like a reference scan.
@@ -160,7 +160,7 @@ fn stage_pack(args: &[String]) {
     let store = fundacad_geom::import::blobstore::BlobStore::open(&root).expect("a blob store");
     let t = Instant::now();
     let mut feature = fundacad_geom::import::import_geometry(source, &fmt, &store).expect("the import runs");
-    emit("import", ms(t.elapsed()), std::fs::metadata(source).map(|m| m.len()).unwrap_or(0), json!({}));
+    emit("import", ms(t.elapsed()), std::fs::metadata(source).map_or(0, |m| m.len()), json!({}));
     feature.insert("id".into(), json!("im"));
     feature.insert("type".into(), json!("import"));
     let doc = json!({"version": fundacad_core::schema::DOCUMENT_VERSION, "parameters": {}, "features": [Value::Object(feature)]});
@@ -189,7 +189,17 @@ fn stage_pack(args: &[String]) {
         let dest = PathBuf::from(format!("{stem}.{ext}"));
         let (took, ()) = median_of(repeat, || {
             let t = Instant::now();
-            container::write_document(&dest, &doc_text, &blobs, &BTreeMap::new(), &[], "bench").expect("the save");
+            container::write_document(
+                &dest,
+                &container::WriteRequest {
+                    document_json: &doc_text,
+                    blob_paths: &blobs,
+                    mesh_paths: &BTreeMap::new(),
+                    carried: &[],
+                    app: "bench",
+                },
+            )
+            .expect("the save");
             (t.elapsed(), ())
         });
         let size = std::fs::metadata(&dest).unwrap().len();
@@ -317,7 +327,7 @@ fn main() {
         Some("open") => stage_open(rest, true),
         Some("reopen") => stage_open(rest, false),
         _ => {
-            eprintln!("bench_open scan|pack|open|reopen, see the header of crates/fundacad-cli/examples/bench_open.rs")
+            eprintln!("bench_open scan|pack|open|reopen, see the header of crates/fundacad-cli/examples/bench_open.rs");
         }
     }
 }

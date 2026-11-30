@@ -2,6 +2,7 @@
 //! non-chaining comparison, `+ -`, `* /`, unary `- !`, then right associative `^`, so `-2^2` is `-(2^2)`.
 //! Arguments are separated by `;` because a comma is a decimal separator in many locales.
 
+use std::f64::consts::PI;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -30,7 +31,7 @@ pub const UNITS: &[(&str, f64, Dim)] = &[
     ("cm", 10.0, Dim::Length),
     ("in", 25.4, Dim::Length),
     ("deg", 1.0, Dim::Angle),
-    ("rad", 180.0 / std::f64::consts::PI, Dim::Angle),
+    ("rad", 180.0 / PI, Dim::Angle),
 ];
 
 pub fn unit(name: &str) -> Option<(f64, Dim)> {
@@ -58,7 +59,7 @@ pub const FUNCTIONS: &[(&str, usize, Option<usize>)] = &[
 /// Names kept free for future functions, so no parameter can shadow one.
 pub const RESERVED_FUNCTIONS: &[&str] = &["pow", "ln", "log", "exp", "sign", "random", "sinh", "cosh", "tanh"];
 
-pub const CONSTANTS: &[(&str, f64)] = &[("PI", std::f64::consts::PI)];
+pub const CONSTANTS: &[(&str, f64)] = &[("PI", PI)];
 
 pub fn constant(name: &str) -> Option<f64> {
     CONSTANTS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)

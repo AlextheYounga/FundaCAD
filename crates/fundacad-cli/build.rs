@@ -9,11 +9,11 @@ fn main() {
 /// where each 1 MiB BRepMesh block is a fresh VirtualAlloc whose page faults serialize the mesh threads.
 fn embed_segment_heap_manifest() {
     println!("cargo:rerun-if-changed=engine.manifest");
-    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !msvc {
         return;
     }
-    let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("engine.manifest");
+    let manifest = path::Path::new(env!("CARGO_MANIFEST_DIR")).join("engine.manifest");
     for kind in ["bins", "examples", "tests"] {
         println!("cargo:rustc-link-arg-{kind}=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-{kind}=/MANIFESTINPUT:{}", manifest.display());

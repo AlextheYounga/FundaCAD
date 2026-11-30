@@ -122,29 +122,34 @@ pub enum FieldKind {
 }
 
 fn find_cycle(defs: &IndexMap<String, ParamDef>, name: &str, refs: &[String]) -> Option<Vec<String>> {
-    fn walk(
-        defs: &IndexMap<String, ParamDef>,
-        name: &str,
-        from: &str,
-        path: &[String],
-        seen: &mut Vec<String>,
-    ) -> Option<Vec<String>> {
-        let mut here = path.to_vec();
-        here.push(from.to_owned());
-        if from == name {
-            return Some(here);
-        }
-        if seen.iter().any(|s| s == from) {
-            return None;
-        }
-        seen.push(from.to_owned());
-        let def = defs.get(from)?;
-        let refs = parse_expr(&def.expr).map(|n| refs_of(&n)).unwrap_or_default();
-        refs.iter().filter(|r| defs.contains_key(*r)).find_map(|r| walk(defs, name, r, &here, seen))
+    struct Search<'a> {
+        defs: &'a IndexMap<String, ParamDef>,
+        target: &'a str,
+        seen: Vec<String>,
     }
-    let mut seen = Vec::new();
+
+    impl Search<'_> {
+        fn walk(&mut self, from: &str, path: &[String]) -> Option<Vec<String>> {
+            let mut here = path.to_vec();
+            here.push(from.to_owned());
+            if from == self.target {
+                return Some(here);
+            }
+            if self.seen.iter().any(|seen| seen == from) {
+                return None;
+            }
+            self.seen.push(from.to_owned());
+            let def = self.defs.get(from)?;
+            let refs = parse_expr(&def.expr).map(|node| refs_of(&node)).unwrap_or_default();
+            refs.iter()
+                .filter(|reference| self.defs.contains_key(*reference))
+                .find_map(|reference| self.walk(reference, &here))
+        }
+    }
+
+    let mut search = Search { defs, target: name, seen: Vec::new() };
     let start = vec![name.to_owned()];
-    refs.iter().find_map(|r| walk(defs, name, r, &start, &mut seen))
+    refs.iter().find_map(|reference| search.walk(reference, &start))
 }
 
 /// Commit-time validation of `expr` for the parameter `name` (or a fresh

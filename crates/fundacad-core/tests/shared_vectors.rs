@@ -2,6 +2,7 @@
 //! tests under tests/document and tests/features replay too, so the two sides cannot drift.
 
 use std::path::Path;
+use std::{error::Error, fs};
 
 use fundacad_core::body_ids::{number, BodyIds, Event};
 use fundacad_core::face_colors::{decode, decode_value, dominant, encode};
@@ -9,37 +10,38 @@ use fundacad_core::schema::FaceColorRuns;
 use indexmap::IndexMap;
 use serde_json::Value;
 
-fn vectors(name: &str) -> Value {
+fn vectors(name: &str) -> Result<Value, Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors").join(name);
-    serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("parse")
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-fn colors(v: &Value) -> Vec<Option<String>> {
-    serde_json::from_value(v.clone()).expect("colors")
+fn colors(v: &Value) -> Result<Vec<Option<String>>, serde_json::Error> {
+    serde_json::from_value(v.clone())
 }
 
 fn recorded(v: &Value) -> Option<IndexMap<String, String>> {
     match v {
-        Value::Object(_) => Some(serde_json::from_value(v.clone()).expect("map")),
+        Value::Object(_) => serde_json::from_value(v.clone()).ok(),
         _ => None,
     }
 }
 
-fn events(v: &Value) -> Vec<Event> {
-    v.as_array()
-        .expect("events")
+fn events(v: &Value) -> Option<Vec<Event>> {
+    v.as_array()?
         .iter()
-        .map(|e| Event {
-            key: e[0].as_str().expect("key").to_owned(),
-            inherit: e[1].as_str().map(str::to_owned),
-            id: e[2].as_str().expect("id").to_owned(),
+        .map(|event| {
+            Some(Event {
+                key: event.get(0)?.as_str()?.to_owned(),
+                inherit: event.get(1)?.as_str().map(str::to_owned),
+                id: event.get(2)?.as_str()?.to_owned(),
+            })
         })
         .collect()
 }
 
 #[test]
 fn body_ids() {
-    let v = vectors("body_ids.json");
+    let v = vectors("body_ids.json").unwrap();
     for pair in v["number"].as_array().expect("number") {
         assert_eq!(Some(number(pair[0].as_str().expect("id"))), pair[1].as_u64(), "{pair}");
     }
@@ -77,21 +79,21 @@ fn body_ids() {
                 "{name}"
             );
         }
-        assert_eq!(ids.events(), events(&s["events"]).as_slice(), "{name}");
+        assert_eq!(ids.events(), events(&s["events"]).unwrap().as_slice(), "{name}");
         let map: IndexMap<String, String> = serde_json::from_value(s["resultingMap"].clone()).expect("map");
         assert_eq!(ids.resulting_map(), map, "{name}");
     }
     for r in v["restore"].as_array().expect("restore") {
         let mut ids = BodyIds::new(recorded(&r["recorded"]));
-        assert_eq!(Some(ids.restore(&events(&r["events"]))), r["expect"].as_bool(), "{}", r["name"]);
+        assert_eq!(Some(ids.restore(&events(&r["events"]).unwrap())), r["expect"].as_bool(), "{}", r["name"]);
     }
 }
 
 #[test]
 fn face_colors() {
-    let v = vectors("face_colors.json");
+    let v = vectors("face_colors.json").unwrap();
     for c in v["encode"].as_array().expect("encode") {
-        let list = colors(&c["colors"]);
+        let list = colors(&c["colors"]).unwrap();
         let packed = encode(&list);
         assert_eq!(serde_json::to_value(&packed).expect("json"), c["packed"], "{}", c["name"]);
         if let Some(p) = &packed {
@@ -100,21 +102,26 @@ fn face_colors() {
     }
     for c in v["decode"].as_array().expect("decode") {
         let count = usize::try_from(c["count"].as_u64().expect("count")).expect("fits");
-        let want = colors(&c["colors"]);
+        let want = colors(&c["colors"]).unwrap();
         assert_eq!(decode_value(Some(&c["packed"]), count), want, "{}", c["packed"]);
         if let Ok(typed) = serde_json::from_value::<FaceColorRuns>(c["packed"].clone()) {
             assert_eq!(decode(Some(&typed), count), want, "{}", c["packed"]);
         }
     }
     for c in v["dominant"].as_array().expect("dominant") {
-        assert_eq!(dominant(&colors(&c["colors"])), c["dominant"].as_str().map(str::to_owned), "{}", c["colors"]);
+        assert_eq!(
+            dominant(&colors(&c["colors"]).unwrap()),
+            c["dominant"].as_str().map(str::to_owned),
+            "{}",
+            c["colors"]
+        );
     }
 }
 
 #[test]
 fn hole_standards() {
     use fundacad_core::hole_standards::{clearance, counterbore, countersink, insert, tap_drill, SIZES};
-    let v = vectors("hole_standards.json");
+    let v = vectors("hole_standards.json").unwrap();
     let row = |table: &str, size: &str| -> Option<Vec<f64>> {
         match &v[table][size] {
             Value::Null => None,
@@ -139,7 +146,7 @@ fn hole_standards() {
 #[test]
 fn join_edits() {
     use fundacad_core::body_ids::{forget_feature, join_went_stale};
-    let v = vectors("join_edits.json");
+    let v = vectors("join_edits.json").unwrap();
     for c in v["stale"].as_array().expect("stale") {
         let before = (!c["before"].is_null()).then_some(&c["before"]);
         assert_eq!(join_went_stale(before, &c["after"]), c["stale"] == true, "{}", c["name"]);
@@ -154,7 +161,7 @@ fn join_edits() {
 #[test]
 fn handed_over() {
     use fundacad_core::body_ids::ensure_map;
-    let v = vectors("handed_over.json");
+    let v = vectors("handed_over.json").unwrap();
     for c in v["cases"].as_array().expect("cases") {
         let mut doc = c["document"].as_object().expect("document").clone();
         assert_eq!(ensure_map(&mut doc), c["filled"] == true, "{}", c["name"]);

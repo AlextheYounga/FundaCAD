@@ -238,6 +238,8 @@ pub fn write_feature_target(features: &mut [Value], feature: &str, field: &str, 
 /// A whole number is written without a fraction, as the app's JSON is.
 fn number(v: f64) -> Value {
     if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        // The exact-integer JSON range is well inside `i64`.
+        #[expect(clippy::cast_possible_truncation)]
         Value::from(v as i64)
     } else {
         Value::from(v)

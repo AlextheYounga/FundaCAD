@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::{error::Error, fs, io};
 
-use fundacad_core::schema::{Feature, Selector, SketchConstraint, SketchEntity, SketchPattern};
+use fundacad_core::schema::{Feature, Num, Selector, SketchConstraint, SketchEntity, SketchPattern};
 use fundacad_core::CadDocument;
 use serde_json::Value;
 
@@ -13,42 +14,43 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn read(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+fn read(path: &Path) -> Result<Value, Box<dyn Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
 /// (label, document) for every real document the repository holds.
-fn documents() -> Vec<(String, Value)> {
+fn documents() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
     let mut out = Vec::new();
     for name in ["python_engine_tests.json", "plugin_tests.json", "app_shapes.json"] {
-        let Value::Array(rows) = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)) else {
-            panic!("{name} is not an array");
-        };
+        let value = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name))?;
+        let Value::Array(rows) = value else { return Err(io::Error::other(format!("{name} is not an array")).into()) };
         for (i, row) in rows.into_iter().enumerate() {
             let label = format!("{name}[{i}] {}", row["source"].as_str().unwrap_or(""));
             out.push((label, row["doc"].clone()));
         }
     }
     for corpus in ["tests/golden/corpus/corpus_fillet.json", "tests/golden/corpus/corpus_fillet_regression.json"] {
-        let v = read(&repo().join(corpus));
-        for case in v["cases"].as_array().expect("cases") {
+        let v = read(&repo().join(corpus))?;
+        let Some(cases) = v["cases"].as_array() else {
+            return Err(io::Error::other(format!("{corpus} has no cases array")).into());
+        };
+        for case in cases {
             out.push((format!("{corpus} {}", case["id"]), case["doc"].clone()));
         }
     }
     let funda = "tests/fixtures/textured_box.funda";
-    out.push((funda.to_owned(), read(&repo().join(funda))));
+    out.push((funda.to_owned(), read(&repo().join(funda))?));
     let versions = repo().join("tests/fixtures/versions");
     let mut found = 0;
-    for entry in std::fs::read_dir(&versions).expect("the version fixtures") {
-        let path = entry.expect("an entry").path();
+    for entry in fs::read_dir(&versions)? {
+        let path = entry?.path();
         if path.extension().is_some_and(|e| e == "funda") {
-            out.push((path.display().to_string(), read(&path)));
+            out.push((path.display().to_string(), read(&path)?));
             found += 1;
         }
     }
     assert_eq!(found, 10, "one fixture per document version");
-    out
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -113,7 +115,7 @@ fn selectors_of(v: &Value, out: &mut Vec<Value>) {
 
 #[test]
 fn every_repository_document_round_trips_and_lands_typed() {
-    let docs = documents();
+    let docs = documents().unwrap();
     assert!(docs.len() > 1000, "expected the fixture and corpus documents, found {}", docs.len());
 
     let mut features = Coverage::default();
@@ -226,13 +228,13 @@ fn every_repository_document_round_trips_and_lands_typed() {
 
 #[test]
 fn unknown_data_is_carried_and_typed_data_is_reachable() {
-    let v = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app_shapes.json"));
+    let v = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app_shapes.json")).unwrap();
     let doc: CadDocument = serde_json::from_value(v[0]["doc"].clone()).expect("load");
     assert_eq!(doc.extra.get("futureTopLevelKey").map(|x| x["anything"][2].clone()), Some(Value::from("x")));
     assert_eq!(doc.rollback, Some(None));
     let Some(Feature::Extrude(e)) = doc.feature("f2") else { panic!("f2 is an extrude") };
     assert_eq!(e.distance.as_number(), Some(25.0));
-    assert!(matches!(&e.active_when, Some(fundacad_core::schema::Num::Expr(n)) if n == "solid"));
+    assert!(matches!(&e.active_when, Some(Num::Expr(n)) if n == "solid"));
     assert_eq!(doc.feature("f38").map(Feature::id), Some("f38"));
     assert!(doc.feature("f38").is_some_and(|f| f.active_when().is_some()));
 
@@ -339,7 +341,7 @@ fn a_build_before_placed_axes_refuses_every_new_axis_form() {
     use fundacad_core::schema::{Axis3, Extra, Num};
     #[derive(Debug, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     struct BeforePlacedAxes {
         id: String,
         count: Num,
@@ -397,7 +399,7 @@ fn a_build_before_targeted_mirrors_refuses_a_mirror_that_names_bodies() {
     use fundacad_core::schema::{Extra, Num, Plane3};
     #[derive(Debug, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     struct BeforeTargetedMirrors {
         id: String,
         plane: Plane3,
@@ -434,12 +436,12 @@ fn features_of(v: &Value, out: &mut Vec<Value>) {
 #[test]
 fn no_ordinary_document_carries_a_field_a_build_ignores() {
     let mut docs: Vec<(String, Value)> =
-        documents().into_iter().filter(|(label, _)| !label.starts_with("python_engine_tests.json")).collect();
+        documents().unwrap().into_iter().filter(|(label, _)| !label.starts_with("python_engine_tests.json")).collect();
     let dir = repo().join("tests/golden/corpus");
-    for entry in std::fs::read_dir(&dir).expect("the corpora") {
+    for entry in fs::read_dir(&dir).expect("the corpora") {
         let path = entry.expect("an entry").path();
         if path.extension().is_some_and(|e| e == "json") {
-            docs.push((path.display().to_string(), read(&path)));
+            docs.push((path.display().to_string(), read(&path).unwrap()));
         }
     }
     let mut found = Vec::new();
@@ -486,7 +488,7 @@ fn horizontal_and_vertical_distances_land_typed_and_keep_their_fields() {
 
 #[test]
 fn a_file_from_a_newer_version_lands_what_it_knows_and_carries_the_rest() {
-    let v = read(&repo().join("tests/fixtures/future/v99.funda"));
+    let v = read(&repo().join("tests/fixtures/future/v99.funda")).unwrap();
     let doc = CadDocument::from_json(&v.to_string()).expect("load");
     assert!(matches!(doc.feature("w1"), Some(Feature::Unknown(_))));
     let Some(Feature::Extrude(e)) = doc.feature("e1") else { panic!("e1 is an extrude") };

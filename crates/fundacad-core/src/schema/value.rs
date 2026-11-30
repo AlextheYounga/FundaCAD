@@ -1,9 +1,10 @@
 //! Scalars and the open building blocks every schema type is made of.
 //! Mirrors `Num`, `Vec3` and the string unions of `src/types.ts`.
 
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
+use std::slice;
 
 /// Unknown keys of an open object, kept verbatim for the next save.
 pub type Extra = Map<String, Value>;
@@ -26,7 +27,7 @@ impl Real {
     /// `None` for NaN and the infinities, which JSON cannot hold.
     pub fn from_f64(v: f64) -> Option<Self> {
         if v.fract() == 0.0 && v.abs() < 9.0e15 {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             return Some(Real(Number::from(v as i64)));
         }
         Number::from_f64(v).map(Real)
@@ -106,7 +107,7 @@ pub enum OneOrMany<T> {
 impl<T> OneOrMany<T> {
     pub fn as_slice(&self) -> &[T] {
         match self {
-            OneOrMany::One(t) => std::slice::from_ref(t),
+            OneOrMany::One(t) => slice::from_ref(t),
             OneOrMany::Many(v) => v,
         }
     }
@@ -121,7 +122,7 @@ impl<T: Serialize> Serialize for OneOrMany<T> {
     }
 }
 
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
+impl<'de, T: DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::Array(items) => items
@@ -139,7 +140,6 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
 pub mod nullable {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    #[allow(clippy::option_option)]
     pub fn serialize<S: Serializer, T: Serialize>(v: &Option<Option<T>>, s: S) -> Result<S::Ok, S::Error> {
         match v {
             Some(inner) => inner.serialize(s),
@@ -147,7 +147,6 @@ pub mod nullable {
         }
     }
 
-    #[allow(clippy::option_option)]
     pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
         Option::<T>::deserialize(d).map(Some)
     }
@@ -217,7 +216,6 @@ macro_rules! tagged_enum {
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq)]
-        #[allow(clippy::large_enum_variant)]
         $vis enum $name {
             $($variant($ty),)+
             Unknown(serde_json::Value),

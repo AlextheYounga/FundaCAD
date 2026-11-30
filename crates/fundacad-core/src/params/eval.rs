@@ -3,18 +3,21 @@
 //! JavaScript's `Math.round`, `min`, `max` and `pow` are kept on purpose: the document's cached values used them.
 
 use super::parse::{constant, parse_expr, BinOp, Expr, ExprError, FUNCTIONS, RESERVED_FUNCTIONS};
+use std::collections;
+use std::f64::consts::PI;
+use std::hash;
 
 pub trait Scope {
     fn get(&self, name: &str) -> Option<f64>;
 }
 
-impl<S: std::hash::BuildHasher> Scope for std::collections::HashMap<String, f64, S> {
+impl<S: hash::BuildHasher> Scope for collections::HashMap<String, f64, S> {
     fn get(&self, name: &str) -> Option<f64> {
-        std::collections::HashMap::get(self, name).copied()
+        collections::HashMap::get(self, name).copied()
     }
 }
 
-impl<S: std::hash::BuildHasher> Scope for indexmap::IndexMap<String, f64, S> {
+impl<S: hash::BuildHasher> Scope for indexmap::IndexMap<String, f64, S> {
     fn get(&self, name: &str) -> Option<f64> {
         indexmap::IndexMap::get(self, name).copied()
     }
@@ -71,12 +74,12 @@ fn js_fold(args: &[f64], pick: fn(f64, f64) -> f64) -> f64 {
 fn apply(name: &str, a: &[f64]) -> f64 {
     let first = a.first().copied().unwrap_or(f64::NAN);
     match name {
-        "sin" => ((first * std::f64::consts::PI) / 180.0).sin(),
-        "cos" => ((first * std::f64::consts::PI) / 180.0).cos(),
-        "tan" => ((first * std::f64::consts::PI) / 180.0).tan(),
-        "asin" => (first.asin() * 180.0) / std::f64::consts::PI,
-        "acos" => (first.acos() * 180.0) / std::f64::consts::PI,
-        "atan" => (first.atan() * 180.0) / std::f64::consts::PI,
+        "sin" => ((first * PI) / 180.0).sin(),
+        "cos" => ((first * PI) / 180.0).cos(),
+        "tan" => ((first * PI) / 180.0).tan(),
+        "asin" => (first.asin() * 180.0) / PI,
+        "acos" => (first.acos() * 180.0) / PI,
+        "atan" => (first.atan() * 180.0) / PI,
         "floor" => first.floor(),
         "ceil" => first.ceil(),
         "round" => js_round(first),

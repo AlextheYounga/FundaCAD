@@ -340,7 +340,7 @@ pub enum PlaneThrough {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlaneOf {
-    Face { face: Selector },
+    Face { face: Box<Selector> },
     Named { plane: String },
 }
 
@@ -350,7 +350,7 @@ pub enum PlaneOf {
 #[serde(untagged)]
 pub enum PointAt {
     Edge {
-        edge: Selector,
+        edge: Box<Selector>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,7 +359,7 @@ pub enum PointAt {
         point: Option<Vec3>,
     },
     Face {
-        face: Selector,
+        face: Box<Selector>,
     },
     Datum {
         datum: String,
@@ -385,8 +385,8 @@ feature_struct!(DatumAxis {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AxisThrough {
     Points {
-        a: PointAt,
-        b: PointAt,
+        a: Box<PointAt>,
+        b: Box<PointAt>,
     },
     /// The axis of a cylindrical face.
     Cylinder {
@@ -403,7 +403,6 @@ pub enum AxisThrough {
 pub struct ImportNode {
     pub name: String,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
-    #[allow(clippy::option_option)]
     pub parent: Option<Option<Real>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
