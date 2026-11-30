@@ -6,11 +6,18 @@
 use crate::{Client, Engine, EngineOptions, Jobs, Outbox, Respawn};
 use fundacad_protocol::{Message, MAX_FRAME};
 use std::collections::{BTreeSet, HashMap};
+use std::env;
+use std::hint;
 use std::io::{self, Read, Write};
+use std::net;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::ops;
+use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
+use tungstenite::handshake as tungstenite_handshake;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{Error as WsError, Message as WsMessage, WebSocket};
@@ -50,7 +57,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `FUNDACAD_<suffix>` or a retired spelling. An empty value is a value, not a
 /// miss.
 pub fn appenv(suffix: &str) -> Option<String> {
-    ["FUNDACAD_", "SINDRI_", "SINDRICAD_"].iter().find_map(|p| std::env::var(format!("{p}{suffix}")).ok())
+    ["FUNDACAD_", "SINDRI_", "SINDRICAD_"].iter().find_map(|p| env::var(format!("{p}{suffix}")).ok())
 }
 
 /// `FUNDACAD_ENGINE_<suffix>`, else the retired `FUNDACAD_SIDECAR_<suffix>`
@@ -97,7 +104,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     let diff = a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y));
-    std::hint::black_box(diff) == 0
+    hint::black_box(diff) == 0
 }
 
 /// The first non-empty value of `key`, decoded the way Python's `parse_qs` does.
@@ -127,7 +134,7 @@ fn form_decode(s: &str) -> String {
 }
 
 fn hex(c: u8) -> Option<u8> {
-    (c as char).to_digit(16).map(|d| d as u8)
+    (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok())
 }
 
 /// A fresh token, the shape of Python's `secrets.token_urlsafe(32)`.
@@ -234,7 +241,7 @@ impl Server {
     }
 
     pub fn port(&self) -> u16 {
-        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+        self.listener.local_addr().map_or(0, |a| a.port())
     }
 
     /// Accepts connections until the process ends.
@@ -242,7 +249,7 @@ impl Server {
         for stream in self.listener.incoming() {
             let Ok(stream) = stream else { continue };
             let shared = self.shared.clone();
-            let spawned = std::thread::Builder::new().name("ws-conn".into()).spawn(move || connection(stream, &shared));
+            let spawned = thread::Builder::new().name("ws-conn".into()).spawn(move || connection(stream, &shared));
             if let Err(e) = spawned {
                 eprintln!("[ws] cannot start a connection thread: {e}");
             }
@@ -262,30 +269,37 @@ pub fn run<J: Jobs + Default>(jobs: J) -> ! {
             }
             Err(e) => {
                 eprintln!("FATAL: cannot mint a token: {e}");
-                std::process::exit(1);
+                process::exit(1);
             }
         },
     };
     let port_text = engine_env("PORT").unwrap_or_else(|| DEFAULT_PORT.to_string());
     let Ok(port) = port_text.trim().parse::<u16>() else {
         eprintln!("FATAL: FUNDACAD_ENGINE_PORT is not a port: {port_text:?}");
-        std::process::exit(1);
+        process::exit(1);
     };
     let gate = Gate::new(token, &appenv("EXTRA_ORIGINS").unwrap_or_default());
-    let addr = SocketAddr::new(HOST.parse().expect("loopback literal"), port);
+    let host = match HOST.parse() {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("FATAL: invalid loopback address: {error}");
+            process::exit(1);
+        }
+    };
+    let addr = SocketAddr::new(host, port);
     let opts = EngineOptions { cancel_grace: Some(CANCEL_GRACE), ..EngineOptions::from_env() };
     let server = match Server::bind_with(jobs, Some(Arc::new(J::default)), opts, addr, gate) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("FATAL: cannot open port {port} on {HOST}");
             eprintln!("  bind failed: {e}");
-            std::process::exit(EXIT_PORT_IN_USE);
+            process::exit(EXIT_PORT_IN_USE);
         }
     };
     println!("LISTENING {port}");
     let _ = io::stdout().flush();
     server.serve();
-    std::process::exit(0)
+    process::exit(0)
 }
 
 /// Gives a connection's slot back however the connection ends.
@@ -338,7 +352,7 @@ struct Conn {
     deadline: Option<Instant>,
 }
 
-impl std::ops::Deref for Conn {
+impl ops::Deref for Conn {
     type Target = TcpStream;
     fn deref(&self) -> &TcpStream {
         &self.stream
@@ -393,7 +407,7 @@ fn to_io(e: WsError) -> io::Error {
 }
 
 // The handshake callback's error type is tungstenite's, not ours to shrink.
-#[allow(clippy::result_large_err)]
+#[expect(clippy::result_large_err)]
 fn connection(stream: TcpStream, shared: &Shared) {
     let Some(pending) = take_count(&shared.pending, MAX_PENDING_HANDSHAKES) else { return };
     let _ = stream.set_nodelay(true);
@@ -404,8 +418,8 @@ fn connection(stream: TcpStream, shared: &Shared) {
     let seen_cb = seen.clone();
     let config =
         WebSocketConfig::default().max_message_size(Some(shared.max_message)).max_frame_size(Some(shared.max_message));
-    let callback = move |req: &tungstenite::handshake::server::Request,
-                         resp: tungstenite::handshake::server::Response| {
+    let callback = move |req: &tungstenite_handshake::server::Request,
+                         resp: tungstenite_handshake::server::Response| {
         let origin = req.headers().get("origin").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
         *seen_cb.lock().unwrap_or_else(|p| p.into_inner()) = (req.uri().query().map(String::from), origin);
         Ok(resp)
@@ -503,7 +517,7 @@ fn refuse(sock: &mut Socket, shared: &Shared, reason: &'static str) {
     }
     let _ = sock.close(Some(CloseFrame { code: CloseCode::Policy, reason: reason.into() }));
     let _ = sock.flush();
-    let _ = sock.get_ref().shutdown(std::net::Shutdown::Both);
+    let _ = sock.get_ref().shutdown(net::Shutdown::Both);
 }
 
 /// Sends a close frame and waits for the client to hang up: dropping a socket with unread bytes resets it, and the
@@ -526,7 +540,7 @@ fn close_and_linger(sock: &mut Socket, code: CloseCode, reason: &'static str) {
             Err(_) => break,
         }
     }
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = stream.shutdown(net::Shutdown::Both);
 }
 
 #[cfg(test)]

@@ -36,7 +36,10 @@ impl DocState {
             }
         }
         if let Some(len) = ops.get("length").and_then(Value::as_u64) {
-            let len = len as usize;
+            let Ok(len) = usize::try_from(len) else {
+                self.doc = None;
+                return None;
+            };
             let feats = doc.entry("features").or_insert_with(|| Value::Array(vec![]));
             if let Value::Array(a) = feats {
                 a.resize(len, Value::Null);
@@ -51,7 +54,11 @@ impl DocState {
                 let (Some(i), Some(f)) = (pair.get(0).and_then(Value::as_u64), pair.get(1)) else {
                     continue;
                 };
-                if let Some(slot) = feats.get_mut(i as usize) {
+                let Ok(i) = usize::try_from(i) else {
+                    self.doc = None;
+                    return None;
+                };
+                if let Some(slot) = feats.get_mut(i) {
                     *slot = f.clone();
                 }
             }

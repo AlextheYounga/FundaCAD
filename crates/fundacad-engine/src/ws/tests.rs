@@ -3,6 +3,7 @@ use crate::JobContext;
 use fundacad_protocol::JobResult;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 const TOKEN: &str = "t0k/en+x";
 
@@ -25,7 +26,7 @@ impl Jobs for Slow {
         self.peak.fetch_max(n, Ordering::SeqCst);
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_millis(300) && !ctx.cancel.is_cancelled() {
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
         }
         self.now.fetch_sub(1, Ordering::SeqCst);
         let mut m = Map::new();

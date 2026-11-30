@@ -3,7 +3,13 @@
 
 use std::collections::HashMap;
 
+use fundacad_protocol::pyjson as fundacad_protocol_pyjson;
+use num_traits::ToPrimitive;
 use serde_json::{json, Map, Value};
+use std::collections;
+use std::mem;
+use std::process;
+use std::time;
 
 /// Seconds a guest counts as present after its last call.
 pub const GUEST_TTL: f64 = 45.0;
@@ -73,14 +79,16 @@ pub struct LiveSession {
 }
 
 fn truthy(v: Option<&Value>) -> bool {
-    fundacad_protocol::pyjson::truthy(v)
+    fundacad_protocol_pyjson::truthy(v)
 }
 
 /// Python `int()` of a JSON revision, `None` where it would raise.
 fn py_int(v: &Value) -> Option<i64> {
     match v {
         Value::Bool(b) => Some(i64::from(*b)),
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)),
+        Value::Number(n) => {
+            n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).and_then(|f| f.trunc().to_i64()))
+        }
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
@@ -96,10 +104,10 @@ fn name_text(v: &Value) -> String {
 /// `RandomState` keys are random per process and step per call, the clock and pid are mixed in on top.
 fn session_nonce() -> String {
     use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let mut h = collections::hash_map::RandomState::new().build_hasher();
+    let now = time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     h.write_u128(now);
-    h.write_u32(std::process::id());
+    h.write_u32(process::id());
     format!("{:010x}", h.finish() & 0xff_ffff_ffff)
 }
 
@@ -133,7 +141,7 @@ impl LiveSession {
 
     /// A session on a monotonic clock started now.
     pub fn monotonic() -> LiveSession {
-        let start = std::time::Instant::now();
+        let start = time::Instant::now();
         LiveSession::new(Box::new(move || start.elapsed().as_secs_f64()))
     }
 
@@ -212,7 +220,7 @@ impl LiveSession {
         // Expire first, then take, or a dead guest's proposal is handed over on its way out.
         let guests = self.guest_names();
         // An edit or import that landed since the guest read would be wiped by handing it over.
-        let (taken, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+        let (taken, stale): (Vec<_>, Vec<_>) = mem::take(&mut self.pending)
             .into_iter()
             .partition(|p| p.get("baseRevision").and_then(Value::as_i64) == Some(revision));
         for p in stale {
@@ -290,7 +298,7 @@ impl LiveSession {
 
     /// [`Self::propose_doc`] for a whole other document (a guest's `doc_new`, `doc_open` or `doc_set`), marked so
     /// the app can refuse it while an import it would swallow is still being read.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn propose_replacing(
         &mut self,
         guest_id: &str,
@@ -344,8 +352,7 @@ impl LiveSession {
         let pid = format!("p{}-{}", self.nonce, self.next_proposal);
         let note = note
             .filter(|n| truthy(Some(n)))
-            .map(|n| Value::String(name_text(n).chars().take(MAX_NOTE).collect()))
-            .unwrap_or(Value::Null);
+            .map_or(Value::Null, |n| Value::String(name_text(n).chars().take(MAX_NOTE).collect()));
         let shown = name.filter(|n| truthy(Some(n))).cloned().unwrap_or_else(|| json!(guest_id));
         let mut p = Map::new();
         p.insert("id".into(), json!(pid));

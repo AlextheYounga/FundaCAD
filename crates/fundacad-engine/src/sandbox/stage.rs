@@ -4,8 +4,13 @@
 use fundacad_protocol::envelope;
 use fundacad_protocol::pyjson::{self, truthy};
 use serde_json::{Map, Value};
+use std::fmt;
+use std::fs;
 use std::fs::File;
+use std::io;
+use std::os;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// An export request pointed into a stage folder, and what it takes to bring its reply back to the user's path.
@@ -136,9 +141,9 @@ impl Delivery {
         match self {
             Delivery::File { from, to } => copy_into(from, to),
             Delivery::Folder { folder, files } => {
-                if let Err(e) = std::fs::create_dir(folder) {
+                if let Err(e) = fs::create_dir(folder) {
                     let shown = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(if e.kind() == io::ErrorKind::AlreadyExists {
                         format!(
                             "{shown} already exists, the separate-bodies export writes a folder of that name. \
                              Choose another name, or move the existing folder."
@@ -148,7 +153,7 @@ impl Delivery {
                     });
                 }
                 files.iter().try_for_each(|(from, to)| copy_into(from, to)).inspect_err(|_| {
-                    let _ = std::fs::remove_dir_all(folder);
+                    let _ = fs::remove_dir_all(folder);
                 })
             }
         }
@@ -158,37 +163,36 @@ impl Delivery {
 /// Writes a part file next to `to` and renames it over, so a failed copy leaves the user's old file as it was.
 fn copy_into(from: &Path, to: &Path) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let failed = |e: &dyn std::fmt::Display| format!("could not write {}: {e}", to.display());
+    let failed = |e: &dyn fmt::Display| format!("could not write {}: {e}", to.display());
     let mut source = open_no_link(from).map_err(|e| failed(&e))?;
     if !source.metadata().map_err(|e| failed(&e))?.is_file() {
         return Err(outside(&from.display()));
     }
     let name = to.file_name().ok_or_else(|| failed(&"the path names no file"))?.to_string_lossy();
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let part = to.with_file_name(format!(".{name}.{}.{n}.part", std::process::id()));
-    let copied = File::create(&part)
-        .and_then(|mut out| std::io::copy(&mut source, &mut out))
-        .and_then(|_| std::fs::rename(&part, to));
+    let part = to.with_file_name(format!(".{name}.{}.{n}.part", process::id()));
+    let copied =
+        File::create(&part).and_then(|mut out| io::copy(&mut source, &mut out)).and_then(|_| fs::rename(&part, to));
     if copied.is_err() {
-        let _ = std::fs::remove_file(&part);
+        let _ = fs::remove_file(&part);
     }
     copied.map_err(|e| failed(&e))
 }
 
 /// A link the engine planted in its folder opens as itself, never as the file it points to, so the shell cannot be
 /// made to copy another file out.
-fn open_no_link(path: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
+fn open_no_link(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
     // FILE_FLAG_OPEN_REPARSE_POINT
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
     options.open(path)
 }
 
-fn outside(path: &dyn std::fmt::Display) -> String {
+fn outside(path: &dyn fmt::Display) -> String {
     format!("the engine answered with a file outside its export folder: {path}")
 }
 

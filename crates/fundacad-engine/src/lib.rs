@@ -14,19 +14,28 @@ pub mod ws;
 pub use doc_state::DocState;
 pub use supervise::{Budget, Clocks};
 
+use fundacad_protocol::pyjson as fundacad_protocol_pyjson;
 use fundacad_protocol::{
-    build_phase, envelope, import_stage, send_reply, CancelToken, JobResult, Limits, Message, ReplyOptions,
+    build_phase, envelope, import_stage, send_reply, CancelToken, JobResult, Limits, Message, ReplyOptions, SendRequest,
 };
 use serde_json::{json, Map, Value};
+use std::any;
 use std::collections::{HashMap, VecDeque};
+use std::env;
 use std::io;
+use std::iter;
+use std::mem;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::process;
+use std::sync;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time;
 use std::time::Duration;
 
-static BUILD: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+static BUILD: sync::OnceLock<Value> = sync::OnceLock::new();
 
 /// The source this executable was built from, answered in `ping` so a client holding two engines can tell whether they
 /// build alike. Set by the executable: a build script here would recompile fundacad-geom on every commit.
@@ -234,12 +243,12 @@ struct Pool<J> {
     serial: AtomicU64,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn spawn_job_thread<J: Jobs>(pool: Arc<Pool<J>>, mut jobs: J) {
-    let spawned = std::thread::Builder::new().name("engine-jobs".into()).spawn(move || {
+    let spawned = thread::Builder::new().name("engine-jobs".into()).spawn(move || {
         let mut docs = Docs::new();
         let abandoned = Arc::new(AtomicBool::new(false));
         let mut owed = false;
@@ -293,7 +302,7 @@ fn ends(ended: &[Ended], client: u64, doc: &str) -> bool {
 /// `owed` carries a release the jobs could not make yet, until it is made or a named document holds something again.
 /// A client that names no document (the MCP's live rebuild) never ends one, so it never keeps the caches held.
 fn forget_ended<J: Jobs>(pool: &Pool<J>, jobs: &mut J, docs: &mut Docs, owed: &mut bool) {
-    let ended = std::mem::take(&mut *lock(&pool.ended));
+    let ended = mem::take(&mut *lock(&pool.ended));
     let unnamed = |docs: &Docs| docs.keys().all(|(_, doc)| doc.is_empty());
     if !ended.is_empty() {
         docs.retain(|(client, doc), held| held.holds() && !ends(&ended, *client, doc));
@@ -408,7 +417,7 @@ impl Engine {
 
     fn handle_for(&self, client: u64, out: &Arc<dyn Outbox>, closed: &Arc<AtomicBool>, msg: Message) {
         let reply = |text: String| {
-            let _ = out.send(&mut std::iter::once(Message::Text(text)));
+            let _ = out.send(&mut iter::once(Message::Text(text)));
         };
         let Message::Text(text) = msg else {
             reply(envelope::err(&Value::Null, "requests are JSON text", None));
@@ -515,7 +524,7 @@ impl Engine {
         };
         let w = waiting.remove(pos);
         drop(waiting);
-        let _ = w.out.send(&mut std::iter::once(Message::Text(envelope::cancelled(&w.id))));
+        let _ = w.out.send(&mut iter::once(Message::Text(envelope::cancelled(&w.id))));
         true
     }
 }
@@ -535,13 +544,13 @@ impl Engine {
             ended += 1;
         }
         let (withdrawn, kept): (Vec<Waiting>, Vec<Waiting>) =
-            std::mem::take(&mut *waiting).into_iter().partition(|w| hit(w.client, &w.doc));
+            mem::take(&mut *waiting).into_iter().partition(|w| hit(w.client, &w.doc));
         *waiting = kept;
         drop(waiting);
         ended += withdrawn.len();
         if answer {
             for w in &withdrawn {
-                let _ = w.out.send(&mut std::iter::once(Message::Text(envelope::cancelled(&w.id))));
+                let _ = w.out.send(&mut iter::once(Message::Text(envelope::cancelled(&w.id))));
             }
         }
         let mut gone = lock(&self.gone);
@@ -618,7 +627,7 @@ fn run_one<J: Jobs>(pool: &Arc<Pool<J>>, jobs: &mut J, docs: &mut Docs, q: Queue
             Some(Running { id: id.clone(), client, doc: doc.clone(), op: op.clone(), cancel: cancel.clone(), serial });
     }
     if announced {
-        let _ = out.send(&mut std::iter::once(Message::Text(envelope::started(&id))));
+        let _ = out.send(&mut iter::once(Message::Text(envelope::started(&id))));
     }
 
     let progress = Arc::new(Progress::default());
@@ -632,13 +641,13 @@ fn run_one<J: Jobs>(pool: &Arc<Pool<J>>, jobs: &mut J, docs: &mut Docs, q: Queue
         let out = out.clone();
         move |reply: Message| {
             let answer = || {
-                let _ = out.send(&mut std::iter::once(reply));
+                let _ = out.send(&mut iter::once(reply));
             };
             if pool.opts.exit_on_breach {
                 answer();
-                std::process::exit(EXIT_BREACH);
+                process::exit(EXIT_BREACH);
             }
-            abandon(&pool, &abandoned, serial, answer)
+            abandon(&pool, &abandoned, serial, answer);
         }
     };
     let watchdog = spawn_watchdog(
@@ -708,10 +717,16 @@ fn run_one<J: Jobs>(pool: &Arc<Pool<J>>, jobs: &mut J, docs: &mut Docs, q: Queue
     };
     let opts = ReplyOptions { binary: truthy(req.get("binary")), chunked: truthy(req.get("chunked")) };
     let encoded = catch_unwind(AssertUnwindSafe(|| {
-        let mut reply = send_reply(id.clone(), result, opts, Some(cancel), Limits::default());
+        let mut reply = send_reply(SendRequest {
+            id: id.clone(),
+            result,
+            options: opts,
+            cancel: Some(cancel),
+            limits: Limits::default(),
+        });
         // Frees the slot just before the last message: a stream checks its cancel
         // token between chunks, and a cancel reaches that token only through the slot.
-        let mut answer = std::iter::from_fn(|| {
+        let mut answer = iter::from_fn(|| {
             let m = reply.next();
             if reply.is_done() {
                 clear_running(pool, serial);
@@ -722,13 +737,19 @@ fn run_one<J: Jobs>(pool: &Arc<Pool<J>>, jobs: &mut J, docs: &mut Docs, q: Queue
     }));
     clear_running(pool, serial);
     if let Err(panic) = encoded {
-        let mut reply = send_reply(id, panicked(&op, &*panic), ReplyOptions::default(), None, Limits::default());
-        let _ = out.send(&mut std::iter::from_fn(|| reply.next()));
+        let mut reply = send_reply(SendRequest {
+            id,
+            result: panicked(&op, &*panic),
+            options: ReplyOptions::default(),
+            cancel: None,
+            limits: Limits::default(),
+        });
+        let _ = out.send(&mut iter::from_fn(|| reply.next()));
     }
 }
 
 /// The answer to a job that panicked; the job thread lives on and takes the next request.
-fn panicked(op: &str, panic: &(dyn std::any::Any + Send)) -> JobResult {
+fn panicked(op: &str, panic: &(dyn any::Any + Send)) -> JobResult {
     let why = panic
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
@@ -738,7 +759,7 @@ fn panicked(op: &str, panic: &(dyn std::any::Any + Send)) -> JobResult {
 }
 
 fn truthy(v: Option<&Value>) -> bool {
-    fundacad_protocol::pyjson::truthy(v)
+    fundacad_protocol_pyjson::truthy(v)
 }
 
 /// Which progress frames a job streams while it runs.
@@ -763,20 +784,17 @@ struct WatchedJob {
 }
 
 /// Streams a rebuild's progress and ends a job that stalls, overruns its wall clock or ignores a cancel past grace.
-fn spawn_watchdog(
-    mut job: WatchedJob,
-    on_breach: impl FnOnce(Message) + Send + 'static,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+fn spawn_watchdog(mut job: WatchedJob, on_breach: impl FnOnce(Message) + Send + 'static) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
         let step = Duration::from_millis(50);
         let mut waited = Duration::ZERO;
         while job.ticking.load(Ordering::SeqCst) {
-            std::thread::sleep(step);
+            thread::sleep(step);
             waited += step;
             let breach = job.watchdog.poll(
                 job.progress.beats.load(Ordering::Relaxed),
                 job.cancel.is_cancelled(),
-                std::time::Instant::now(),
+                time::Instant::now(),
             );
             if let Some(breach) = breach {
                 if job.claimed.swap(true, Ordering::SeqCst) {
@@ -809,10 +827,12 @@ fn spawn_watchdog(
             let frame = if job.frames == Frames::Building {
                 envelope::building_in(
                     &job.id,
-                    p.phase.load(Ordering::Relaxed),
-                    p.feature.load(Ordering::Relaxed),
-                    p.meshed.load(Ordering::Relaxed),
-                    p.mesh_total.load(Ordering::Relaxed),
+                    envelope::BuildProgress {
+                        phase: p.phase.load(Ordering::Relaxed),
+                        feature: p.feature.load(Ordering::Relaxed),
+                        meshed: p.meshed.load(Ordering::Relaxed),
+                        mesh_total: p.mesh_total.load(Ordering::Relaxed),
+                    },
                 )
             } else {
                 let stage = p.stage.load(Ordering::Relaxed);
@@ -823,14 +843,14 @@ fn spawn_watchdog(
                     import_stage::pct(p.stage_done.load(Ordering::Relaxed), p.stage_total.load(Ordering::Relaxed));
                 envelope::importing(&job.id, stage, import_stage::label(stage), pct)
             };
-            let _ = job.out.send(&mut std::iter::once(Message::Text(frame)));
+            let _ = job.out.send(&mut iter::once(Message::Text(frame)));
         }
     })
 }
 
 /// Overridable so a test of the start-up wait does not sit through the real grace.
 fn start_grace() -> f64 {
-    std::env::var("FUNDACAD_ENGINE_START_GRACE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(live::START_GRACE)
+    env::var("FUNDACAD_ENGINE_START_GRACE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(live::START_GRACE)
 }
 
 #[cfg(test)]

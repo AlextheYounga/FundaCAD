@@ -2,8 +2,13 @@
 //! request is answered, the thread finishes with nowhere to send, and a fresh job thread takes the queue.
 
 use crate::JobContext;
+use fundacad_protocol::envelope as fundacad_protocol_envelope;
+use fundacad_protocol::pyjson as fundacad_protocol_pyjson;
 use fundacad_protocol::JobResult;
 use serde_json::{Map, Value};
+use std::env;
+use std::fs;
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -30,7 +35,7 @@ pub struct Clocks {
 impl Clocks {
     pub fn from_env() -> Clocks {
         let secs = |name: &str, default: Duration| {
-            std::env::var(name)
+            env::var(name)
                 .ok()
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|s| s.is_finite() && *s > 0.0)
@@ -67,7 +72,7 @@ impl Clocks {
     fn import_budget(&self, path: Option<&Value>) -> Duration {
         let mib = path
             .and_then(Value::as_str)
-            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|p| fs::metadata(p).ok())
             .map_or(0.0, |m| m.len() as f64 / (1024.0 * 1024.0));
         Duration::from_secs_f64(90f64.max(60.0 + 1.5 * mib))
     }
@@ -80,7 +85,7 @@ impl Default for Clocks {
 }
 
 fn truthy(v: Option<&Value>) -> bool {
-    fundacad_protocol::pyjson::truthy(v)
+    fundacad_protocol_pyjson::truthy(v)
 }
 
 /// Why a job was ended from outside.
@@ -113,7 +118,7 @@ impl Breach {
             }
             Breach::TimedOut => "operation timed out, geometry too complex or degenerate".into(),
             Breach::IgnoredCancel => {
-                if let Value::Object(m) = fundacad_protocol::envelope::cancelled_result() {
+                if let Value::Object(m) = fundacad_protocol_envelope::cancelled_result() {
                     return m;
                 }
                 "cancelled".into()
@@ -167,7 +172,7 @@ impl Watchdog {
 pub const TEST_SLEEP_OP: &str = "testSleep";
 
 pub fn test_ops_enabled() -> bool {
-    std::env::var("FUNDACAD_ENGINE_TEST_OPS").is_ok_and(|v| v == "1")
+    env::var("FUNDACAD_ENGINE_TEST_OPS").is_ok_and(|v| v == "1")
 }
 
 /// `{"seconds": s, "tick": bool}`: sleeps `s`, beating every 100 ms when `tick`,
@@ -181,7 +186,7 @@ pub fn test_sleep(req: &Map<String, Value>, ctx: &JobContext) -> JobResult {
         if !deaf && ctx.cancel.is_cancelled() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
         if tick {
             ctx.progress.tick();
         }
@@ -199,10 +204,10 @@ pub fn hold_ms(spec: &str, op: &str) -> Option<u64> {
 /// Holds a job at its start for the time `FUNDACAD_TEST_HOLD` gives its op, so an end to end check can switch
 /// documents while a long job runs. Beats while it waits and stops on cancel.
 pub fn test_hold(op: &str, ctx: &JobContext) {
-    let Some(ms) = std::env::var("FUNDACAD_TEST_HOLD").ok().and_then(|s| hold_ms(&s, op)) else { return };
+    let Some(ms) = env::var("FUNDACAD_TEST_HOLD").ok().and_then(|s| hold_ms(&s, op)) else { return };
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end && !ctx.cancel.is_cancelled() {
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
         ctx.progress.tick();
     }
 }

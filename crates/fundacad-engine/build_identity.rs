@@ -1,3 +1,8 @@
+use std::env;
+use std::fs;
+use std::path;
+use std::process;
+
 // The build identity an engine answers `ping` with (docs/PROTOCOL.md), `include!`d by the cli and src-tauri build
 // scripts. It is the source commit plus a hash of uncommitted changes, so two executables built from one tree agree,
 // and `{}` without git, which a client reads as "cannot say".
@@ -8,9 +13,9 @@ const ENGINE_SOURCE: &[&str] = &["crates", "third_party", "Cargo.toml", "Cargo.l
 const NOT_ENGINE_SOURCE: &str = ":(exclude)crates/fundacad-mcp";
 
 fn emit_engine_build() {
-    let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let manifest = path::PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let git = |args: &[&str]| -> Option<Vec<u8>> {
-        let out = std::process::Command::new("git").args(args).current_dir(&manifest).output().ok()?;
+        let out = process::Command::new("git").args(args).current_dir(&manifest).output().ok()?;
         out.status.success().then_some(out.stdout)
     };
     let text = |args: &[&str]| git(args).map(|o| String::from_utf8_lossy(&o).trim().to_string());
@@ -18,18 +23,18 @@ fn emit_engine_build() {
         println!("cargo:rustc-env=FUNDACAD_BUILD={{}}");
         return;
     };
-    let root = std::path::PathBuf::from(root);
+    let root = path::PathBuf::from(root);
 
     // HEAD moves on a checkout, the branch ref on a commit. Both live in git's
     // own directory, which for a worktree is not `.git` in the checkout, and
     // git names them relative to the directory it was asked from.
-    let mut watched: Vec<std::path::PathBuf> = ["HEAD", "packed-refs"]
+    let mut watched: Vec<path::PathBuf> = ["HEAD", "packed-refs"]
         .iter()
         .filter_map(|p| text(&["rev-parse", "--git-path", p]))
         .chain(text(&["symbolic-ref", "-q", "HEAD"]).and_then(|r| text(&["rev-parse", "--git-path", &r])))
         .map(|p| manifest.join(p))
         .collect();
-    if let Ok(crates) = std::fs::read_dir(root.join("crates")) {
+    if let Ok(crates) = fs::read_dir(root.join("crates")) {
         watched
             .extend(crates.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n != "fundacad-mcp")));
     }
@@ -64,7 +69,7 @@ fn emit_engine_build() {
     };
     for name in &changed {
         feed(name);
-        match std::fs::read(root.join(String::from_utf8_lossy(name).as_ref())) {
+        match fs::read(root.join(String::from_utf8_lossy(name).as_ref())) {
             Ok(bytes) => {
                 feed(&(bytes.len() as u64).to_le_bytes());
                 feed(&bytes);

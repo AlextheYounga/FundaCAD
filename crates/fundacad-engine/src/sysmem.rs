@@ -1,6 +1,7 @@
 //! Available physical memory. Every probe answers None rather than guessing: refusing an import on a failed probe is
 //! worse than the out of memory kill the refusal is meant to prevent.
 
+use fundacad_protocol::frame as fundacad_protocol_frame;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 /// Memory that can plausibly be allocated now, in bytes: MemAvailable on Linux (MemFree leaves out reclaimable page
@@ -15,7 +16,7 @@ pub fn available_bytes() -> Option<u64> {
 
 /// A human size for an error message, "1.8 GiB", `sysmem.describe`.
 pub fn describe(nbytes: u64) -> String {
-    fundacad_protocol::frame::describe_size(usize::try_from(nbytes).unwrap_or(usize::MAX))
+    fundacad_protocol_frame::describe_size(usize::try_from(nbytes).unwrap_or(usize::MAX))
 }
 
 /// `mesh_import.IMPORT_RSS_PER_FILE_BYTE`: peak resident bytes per file byte

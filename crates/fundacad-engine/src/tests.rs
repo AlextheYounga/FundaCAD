@@ -1,6 +1,7 @@
 use super::*;
 use fundacad_protocol::{FullBody, MeshResult, WireBody};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
 use std::time::Instant;
 
 struct Collect(Mutex<Sender<Message>>);
@@ -112,7 +113,7 @@ fn cancel_stops_the_running_job_and_only_that_one() {
     let t0 = Instant::now();
     while e.running.lock().unwrap().is_none() {
         assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     send(&e, json!({"id": "c1", "op": "cancel", "target": "someone-else"}));
     assert_eq!(text(next(&rx))["result"], json!({"cancelled": false}));
@@ -143,7 +144,7 @@ fn a_closed_client_loses_its_queued_jobs_and_its_running_one() {
     let t0 = Instant::now();
     while engine.running.lock().unwrap().is_none() {
         assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     a.handle(Message::Text(json!({"id": "a2", "op": "rebuild", "document": doc}).to_string()));
     b.handle(Message::Text(json!({"id": "bc", "op": "cancel"}).to_string()));
@@ -186,7 +187,7 @@ fn the_live_session_answers_while_a_job_runs_and_follows_the_connection() {
     let t0 = Instant::now();
     while engine.running.lock().unwrap().is_none() {
         assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
 
     let r = call(
@@ -246,7 +247,7 @@ struct Deaf;
 impl Jobs for Deaf {
     fn rebuild(&mut self, doc: &Value, _t: f64, _k: &Map<String, Value>, _f: bool, _ctx: &JobContext) -> JobResult {
         let secs = doc["sleep"].as_f64().unwrap_or(0.0);
-        std::thread::sleep(Duration::from_secs_f64(secs));
+        thread::sleep(Duration::from_secs_f64(secs));
         let mut m = Map::new();
         m.insert("slept".into(), json!(secs));
         JobResult::Json(m)
@@ -271,7 +272,7 @@ struct Lagging(Collect, Duration);
 impl Outbox for Lagging {
     fn send(&self, msgs: &mut dyn Iterator<Item = Message>) -> io::Result<()> {
         let sent = self.0.send(msgs);
-        std::thread::sleep(self.1);
+        thread::sleep(self.1);
         sent
     }
 }
@@ -310,7 +311,7 @@ fn a_cancel_the_job_ignores_is_answered_after_the_grace() {
     let t0 = Instant::now();
     while e.running.lock().unwrap().is_none() {
         assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
     send(&e, json!({"id": "c", "op": "cancel", "target": "long"}));
     assert_eq!(reply_to(&rx, "c")["result"]["cancelled"], true);
@@ -327,7 +328,7 @@ fn until_running(engine: &Engine) {
     let t0 = Instant::now();
     while engine.running.lock().unwrap().is_none() {
         assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -541,7 +542,7 @@ fn until_count(n: &AtomicI64, want: i64) {
     let t0 = Instant::now();
     while n.load(Ordering::SeqCst) != want {
         assert!(t0.elapsed() < Duration::from_secs(5), "count stayed {} not {want}", n.load(Ordering::SeqCst));
-        std::thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

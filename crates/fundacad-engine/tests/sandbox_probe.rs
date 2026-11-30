@@ -73,7 +73,7 @@ struct Probe {
 
 impl Probe {
     fn get(&self, key: &str) -> &str {
-        self.results.get(key).map(String::as_str).unwrap_or_else(|| panic!("no {key} in {:?}", self.results))
+        self.results.get(key).map_or_else(|| panic!("no {key} in {:?}", self.results), String::as_str)
     }
 
     fn ok(&self, key: &str) {

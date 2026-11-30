@@ -5,6 +5,7 @@ use crate::{Engine, EngineOptions, Jobs, Outbox};
 use fundacad_protocol::{read_message, write_message, Message};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+use std::process;
 use std::sync::{Arc, Mutex};
 
 struct FrameOut(Mutex<BufWriter<File>>);
@@ -32,7 +33,7 @@ pub fn serve<J: Jobs + Default>(jobs: J, beside: impl FnOnce(&Arc<Engine>)) -> !
         Ok(f) => f,
         Err(e) => {
             eprintln!("engine: cannot take stdout for frames: {e}");
-            std::process::exit(2);
+            process::exit(2);
         }
     };
     // No cancel grace: the app's supervisor restarts a worker that ignores a
@@ -48,10 +49,10 @@ pub fn serve<J: Jobs + Default>(jobs: J, beside: impl FnOnce(&Arc<Engine>)) -> !
     loop {
         match read_message(&mut stdin) {
             Ok(Some(msg)) => engine.handle(msg),
-            Ok(None) => std::process::exit(0),
+            Ok(None) => process::exit(0),
             Err(e) => {
                 eprintln!("engine: bad frame from the app: {e}");
-                std::process::exit(3);
+                process::exit(3);
             }
         }
     }

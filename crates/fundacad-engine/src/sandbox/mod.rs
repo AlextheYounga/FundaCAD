@@ -38,7 +38,7 @@ pub fn decide(env: Option<&str>, policy: Policy) -> Decision {
 /// Points the app's worker at its own temp folder, which also holds the stage its exports go through, and says whether
 /// it enters its reduced rights, given the shell's value of [`ENV`]. Without that folder an export to the user's folder
 /// would be refused, so the worker then runs without them.
-pub fn worker_env(cmd: &mut std::process::Command, temp: Option<&Path>, env: Option<&str>) -> bool {
+pub fn worker_env(cmd: &mut process::Command, temp: Option<&Path>, env: Option<&str>) -> bool {
     let Some(dir) = temp else {
         cmd.env(ENV, "0");
         return false;
@@ -89,7 +89,7 @@ impl Outcome {
 /// Enters the sandbox when [`ENV`] and the policy ask for it, and logs the one line when it runs without.
 /// Call it before any thread starts: on Linux the write rules bind only the calling thread and the ones it starts later.
 pub fn enter(policy: Policy, writable: &[PathBuf]) -> Outcome {
-    let outcome = enter_with(std::env::var(ENV).ok().as_deref(), policy, writable);
+    let outcome = enter_with(env::var(ENV).ok().as_deref(), policy, writable);
     outcome.report();
     outcome
 }
@@ -105,7 +105,7 @@ pub fn enter_with(env: Option<&str>, policy: Policy, writable: &[PathBuf]) -> Ou
 /// Creates the writable folders and keeps those that exist: a rule cannot name a missing folder, which would then stay
 /// read only.
 pub fn prepare(writable: &[PathBuf]) -> Vec<PathBuf> {
-    writable.iter().filter(|dir| std::fs::create_dir_all(dir).is_ok()).cloned().collect()
+    writable.iter().filter(|dir| fs::create_dir_all(dir).is_ok()).cloned().collect()
 }
 
 /// True when `dir` is one of the `shared` folders or lies above one. Opening it to the engine would open the user's
@@ -140,6 +140,9 @@ use linux::{close_network as platform_close_network, enter as platform_enter};
 
 #[cfg(windows)]
 mod windows;
+use std::env;
+use std::fs;
+use std::process;
 #[cfg(windows)]
 use windows::enter as platform_enter;
 #[cfg(windows)]

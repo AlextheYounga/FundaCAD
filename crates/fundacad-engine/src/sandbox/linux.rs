@@ -48,7 +48,7 @@ const NR_OFFSET: u32 = 0;
 const ARCH_OFFSET: u32 = 4;
 
 fn op(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-    libc::sock_filter { code: code as u16, jt, jf, k }
+    libc::sock_filter { code: u16::try_from(code).unwrap_or_default(), jt, jf, k }
 }
 
 /// socket() of any family and io_uring_setup() fail with EACCES in every thread. io_uring is closed too, since its
@@ -66,12 +66,13 @@ pub fn close_network() -> Result<(), String> {
         op(equal, arch, 0, 5),
         op(load, NR_OFFSET, 0, 0),
         op(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, X32_SYSCALL_BIT, 3, 0),
-        op(equal, libc::SYS_socket as u32, 2, 0),
-        op(equal, libc::SYS_io_uring_setup as u32, 1, 0),
+        op(equal, u32::try_from(libc::SYS_socket).unwrap_or_default(), 2, 0),
+        op(equal, u32::try_from(libc::SYS_io_uring_setup).unwrap_or_default(), 1, 0),
         op(ret, libc::SECCOMP_RET_ALLOW, 0, 0),
         op(ret, deny, 0, 0),
     ];
-    let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    let program =
+        libc::sock_fprog { len: u16::try_from(filter.len()).unwrap_or(u16::MAX), filter: filter.as_mut_ptr() };
     // SAFETY: the kernel copies the program before the call returns, and it outlives the call.
     unsafe {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
