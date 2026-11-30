@@ -1,7 +1,7 @@
 //! A body's rebuild payload says why it is not a sound solid, in the words
 //! inspect uses, so the app can say so in place of a volume and a mass.
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod unsound;
 
 use fundacad_geom::builder::NoWatch;

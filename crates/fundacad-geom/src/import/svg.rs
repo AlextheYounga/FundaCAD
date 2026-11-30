@@ -384,7 +384,7 @@ fn arc_segs(out: &mut Vec<Seg>, m: &Aff, c: P, rx: f64, ry: f64, phi: f64, t0: f
 }
 
 /// SVG F.6.5: an endpoint arc as centre, radii and angles.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn svg_arc(out: &mut Vec<Seg>, m: &Aff, p1: P, p2: P, rx: f64, ry: f64, rot_deg: f64, large: bool, sweep: bool) {
     let (mut rx, mut ry) = (rx.abs(), ry.abs());
     if rx == 0.0 || ry == 0.0 || p1 == p2 {
@@ -718,8 +718,7 @@ pub fn read_svg(data: &[u8]) -> Result<SvgRead, String> {
             let name = c
                 .attribute((INKSCAPE_NS, "label"))
                 .or_else(|| c.attribute("id"))
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("Group {}", groups.len() + 1));
+                .map_or_else(|| format!("Group {}", groups.len() + 1), str::to_string);
             let mut g = Group { name: Some(name), filled: vec![], strokes: vec![] };
             ctx.walk(c, m, &style, 0, &mut g)?;
             groups.push(g);

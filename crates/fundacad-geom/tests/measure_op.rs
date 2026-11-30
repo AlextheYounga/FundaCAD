@@ -104,7 +104,7 @@ fn a_box_measures_its_wall_its_edge_and_its_corner() {
     assert!(near3(vec3(&m["a"]["normal"]), [-1.0, 0.0, 0.0]), "{m}");
     assert_eq!(m["a"]["body"], "body1", "{m}");
 
-    let corner = measure(&d, left.clone(), Some(front), Some("angle"));
+    let corner = measure(&d, left, Some(front), Some("angle"));
     assert!(near(num(&corner["between"]["angle"]["value"]), 90.0), "{corner}");
     assert!(near(num(&corner["between"]["angle"]["normals"]), 90.0), "{corner}");
     assert!(corner["between"].get("distance").is_none(), "want narrows: {corner}");

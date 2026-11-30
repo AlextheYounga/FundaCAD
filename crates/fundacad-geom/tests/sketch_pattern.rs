@@ -100,7 +100,7 @@ fn a_rectangular_pattern_of_a_rotated_rectangle_repeats_it_rotated() {
         ),
     );
     assert!((v - 3.0 * 20.0 * 6.0 * 5.0).abs() < 1e-6 * v, "volume {v}");
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     let c: Vec<[f64; 2]> = (0..3).flat_map(|i| corners(20.0, 6.0, 40.0 * i as f64, 0.0, 30.0)).collect();
     let lo = |k: usize| c.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
     let hi = |k: usize| c.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);

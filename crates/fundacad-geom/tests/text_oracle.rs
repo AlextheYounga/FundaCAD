@@ -188,7 +188,7 @@ fn renamed(font: &[u8], family: &str) -> Vec<u8> {
     }
     table.extend(blob);
     let mut out = font.to_vec();
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     let at = out.len() as u32;

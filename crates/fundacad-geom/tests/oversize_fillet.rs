@@ -736,7 +736,7 @@ fn two_distance_chamfers_that_just_meet_at_three_edge_corners_cut_the_corner_tri
             vec![two_distance("c", d, d2, all(), json!({}))],
         ))
     };
-    let top_and_z = json!([top.clone(), z_edges()]);
+    let top_and_z = json!([top, z_edges()]);
     let got = vec![
         block(4.0, 10.0, all()),
         block(10.0, 4.0, all()),

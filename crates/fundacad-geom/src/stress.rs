@@ -116,7 +116,7 @@ pub struct Material {
 
 /// (name, other spellings, E, nu, yield, density, printed). The app mirrors the names and
 /// values.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 const PRESETS: [(&str, &[&str], f64, f64, f64, f64, bool); 8] = [
     ("PLA", &[], 3500.0, 0.36, 50.0, 1.24, true),
     ("PETG", &[], 2100.0, 0.38, 50.0, 1.27, true),

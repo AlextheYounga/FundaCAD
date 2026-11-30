@@ -15,8 +15,7 @@ fn corpus_doc(name: &str) -> Value {
         .expect("documents")
         .iter()
         .find(|d| d["name"] == name)
-        .map(|d| d["document"].clone())
-        .unwrap_or_else(|| panic!("no corpus document called {name}"))
+        .map_or_else(|| panic!("no corpus document called {name}"), |d| d["document"].clone())
 }
 
 fn covers(outer: [f64; 6], inner: [f64; 6], slack: f64) -> bool {

@@ -97,7 +97,7 @@ fn project_geometry_and_refresh_answer_over_the_protocol() {
         json!({"results": [{"source_index": 0, "ok": true,
             "curves": [{"curve": {"kind": "circle", "x": 0.0, "y": 0.0, "r": 10.0}}]}]})
     );
-    let mut doc = cyl.clone();
+    let mut doc = cyl;
     doc["features"].as_array_mut().unwrap().push(json!({"id": "s", "type": "sketch", "plane": "XY", "entities": [
         {"id": "p", "type": "projected", "source": {"kind": "silhouette", "body": "body1", "group": "p"},
          "curve": {"kind": "circle", "x": 0, "y": 0, "r": 9}}]}));

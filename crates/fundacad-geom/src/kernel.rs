@@ -744,7 +744,7 @@ pub fn edge_spline(points: &[[f64; 2]]) -> KResult<Shape> {
 /// when they are well formed, else uniform 0, 1, 2, ...
 pub fn bspline_knots(n: usize, degree: Option<f64>, closed: bool, stored: Option<&[f64]>) -> (usize, Vec<f64>) {
     let want = degree.filter(|d| d.is_finite()).map_or(3.0, |d| d.round().max(1.0));
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let p = (want as usize).min(n.saturating_sub(1)).max(1);
     let m = if closed { n + 1 } else { (n + 1).saturating_sub(p) };
     if let Some(k) = stored {
@@ -752,18 +752,18 @@ pub fn bspline_knots(n: usize, degree: Option<f64>, closed: bool, stored: Option
             return (p, k.to_vec());
         }
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     (p, (0..m).map(|i| i as f64).collect())
 }
 
 pub fn edge_bspline(poles: &[[f64; 2]], degree: Option<f64>, closed: bool, knots: Option<&[f64]>) -> KResult<Shape> {
     let (p, k) = bspline_knots(poles.len(), degree, closed, knots);
     let last = k.len().saturating_sub(1);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let end = if closed { 1 } else { p as i32 + 1 };
     let mults: Vec<i32> = (0..k.len()).map(|i| if i == 0 || i == last { end } else { 1 }).collect();
     let flat: Vec<f64> = poles.iter().flatten().copied().collect();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let deg = p as i32;
     run(
         "Geom_BSplineCurve",
@@ -1003,7 +1003,7 @@ pub fn axial_scale(s: &Shape, factor: f64, dir: [f64; 3], hold: f64) -> KResult<
 
 /// A helix of `pitch` rising `height`, radius `radius`, on the plane at `origin`
 /// with axes `x` and `z`, swept by `wire` with its binormal pinned to `axis`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn screw_sweep(
     wire: &Shape,
     origin: [f64; 3],

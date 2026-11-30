@@ -20,8 +20,7 @@ fn corpus_doc(name: &str) -> Value {
         .expect("documents")
         .iter()
         .find(|d| d["name"] == name)
-        .map(|d| d["document"].clone())
-        .unwrap_or_else(|| panic!("no corpus document called {name}"))
+        .map_or_else(|| panic!("no corpus document called {name}"), |d| d["document"].clone())
 }
 
 /// `boxes_move_two_bodies` with both moves slanted off the axes.
@@ -129,7 +128,7 @@ fn cached_replies_are_byte_identical_to_a_cold_mesh() {
     let one: Map<String, Value> =
         held.iter().filter(|(k, _)| **k == ids[0]).map(|(k, v)| (k.clone(), v.clone())).collect();
     let mut sums = Vec::new();
-    for known in [Map::new(), one, held.clone(), now.clone()] {
+    for known in [Map::new(), one, held, now] {
         let warm = bytes(&cache.mesh(&r, TOL, &known, &mut |_, _| {}));
         assert_eq!(warm, bytes(&cold(&edited, &known)), "known {known:?}");
         sums.push(blake2_hex(&warm));

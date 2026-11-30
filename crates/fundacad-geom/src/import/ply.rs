@@ -131,7 +131,7 @@ fn header(data: &[u8]) -> Result<(Format, Vec<Element>, usize), String> {
                     "binary_little_endian" => Format::Little,
                     "binary_big_endian" => Format::Big,
                     _ => return Err(bad(&format!("the '{f}' encoding is not known"))),
-                })
+                });
             }
             ["element", name, count] => elements.push(Element {
                 name: (*name).into(),

@@ -139,7 +139,7 @@ fn a_pre_v5_inline_brep_rebuilds_like_its_blob_and_migrates() {
     let mut legacy = pay.clone();
     legacy.remove("geom");
     legacy.insert("brep".into(), json!(b64));
-    let from_blob = clean(&doc_of(pay.clone()));
+    let from_blob = clean(&doc_of(pay));
     let from_inline = clean(&doc_of(legacy.clone()));
     let names = |r: &Rebuild| r.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&from_blob), names(&from_inline));

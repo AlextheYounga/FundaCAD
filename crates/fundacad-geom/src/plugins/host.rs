@@ -232,7 +232,7 @@ impl Component {
         cancel: Option<CancelToken>,
         f: impl FnOnce(&Plugin, &mut Store<State>) -> wasmtime::Result<R>,
     ) -> Result<R, String> {
-        let mut store = Store::new(engine(), State::new(scope, cancel.clone(), self.files_read));
+        let mut store = Store::new(engine(), State::new(scope, cancel, self.files_read));
         store.limiter(|s| &mut s.limits);
         let started = Instant::now();
         store.epoch_deadline_callback(move |ctx| {

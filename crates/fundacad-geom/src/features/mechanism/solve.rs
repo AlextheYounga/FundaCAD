@@ -637,7 +637,7 @@ mod tests {
         let mut a = vec![4.0, 2.0, 2.0, 3.0];
         let x = cholesky_solve(&mut a, 2, vec![2.0, 1.0]).unwrap();
         assert!((x[0] - 0.5).abs() < 1e-15 && x[1].abs() < 1e-15);
-        assert!(cholesky_solve(&mut vec![0.0], 1, vec![1.0]).is_none());
+        assert!(cholesky_solve(&mut [0.0], 1, vec![1.0]).is_none());
     }
 
     #[test]

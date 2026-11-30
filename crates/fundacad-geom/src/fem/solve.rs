@@ -983,7 +983,7 @@ fn turnings_of(mesh: &TetMesh, supports: &[Support]) -> Vec<Turning> {
         match &s.hold {
             Hold::Fixed => {}
             Hold::Pinned(axes) => {
-                pins.extend(axes.iter().map(|a| Turning { pivot: Pivot::Pin, origin: a.origin, dir: Some(a.dir) }))
+                pins.extend(axes.iter().map(|a| Turning { pivot: Pivot::Pin, origin: a.origin, dir: Some(a.dir) }));
             }
             Hold::Slider(faces) => {
                 for (&id, face) in s.faces.iter().zip(faces) {
@@ -1513,7 +1513,7 @@ struct Fields {
 
 /// Solves K u = f with `prescribed` displacements given and the partial `holds` kept from moving that way, then
 /// recovers the smoothed stress, the reactions and the strain energy.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn analyse(
     q: &Quadratic,
     geo: &[Geometry],

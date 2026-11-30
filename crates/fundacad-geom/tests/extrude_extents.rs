@@ -334,7 +334,7 @@ fn a_press_pull_up_to_a_plane_or_a_point_with_an_offset() {
 #[test]
 fn a_press_pull_up_to_a_target_on_the_face_keeps_the_body_and_says_so() {
     let sel = json!({"kind": "face", "by": "nearest", "point": [0, 0, 19]});
-    let r = build(json!({"z2": 20}), two_blocks(json!({"upTo": sel.clone()})));
+    let r = build(json!({"z2": 20}), two_blocks(json!({"upTo": sel})));
     ok(&r);
     near(bbox(&r, 0)[5], 19.0, "near target");
     let r = build(json!({"z2": 40}), two_blocks(json!({"upTo": sel})));

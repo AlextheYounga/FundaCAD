@@ -224,7 +224,7 @@ fn a_domed_hole_end_deepens_along_its_wall() {
     let cap = [0.5, 0.5, 4.0 - (4.0f64 - 0.5).sqrt()];
     let axis = hole_axis(&shape, &face_at(&shape, cap)).expect("an axis");
     assert!(axis.hole);
-    let mut deeper = before.clone();
+    let mut deeper = before;
     deeper["features"].as_array_mut().unwrap().extend(push(cap, json!(-1.5), Some("axis")));
     let after = built(&deeper);
     let (removed, bbox) = difference(&shape, &after);

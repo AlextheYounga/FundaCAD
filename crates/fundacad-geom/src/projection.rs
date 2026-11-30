@@ -223,8 +223,8 @@ pub fn silhouette(shape: &Shape, plane: &Frame) -> FResult<Vec<Value>> {
                 let p = pts(&c);
                 let span = |g: fn(&P2) -> f64| {
                     let v: Vec<f64> = p.iter().map(g).collect();
-                    v.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-                        - v.iter().cloned().fold(f64::INFINITY, f64::min)
+                    v.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                        - v.iter().copied().fold(f64::INFINITY, f64::min)
                 };
                 if span(|q| q.0) < 1e-6 && span(|q| q.1) < 1e-6 {
                     continue;

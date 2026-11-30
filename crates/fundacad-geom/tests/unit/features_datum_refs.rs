@@ -324,7 +324,7 @@ fn a_reference_to_a_datum_further_down_is_refused_and_says_so() {
     let r = builder::rebuild(&typed, &d, &NoWatch).expect("not cancelled");
     for (id, later) in [("m", "p"), ("ax", "pt")] {
         let e = r.errors.iter().find(|e| e.feature_id.as_deref() == Some(id));
-        let msg = e.map(|e| e.message.as_str()).unwrap_or("");
+        let msg = e.map_or("", |e| e.message.as_str());
         assert!(msg.contains("comes after") && msg.contains(later), "{id}: {:?}", r.errors);
     }
 }

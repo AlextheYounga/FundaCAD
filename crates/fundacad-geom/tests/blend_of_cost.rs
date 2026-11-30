@@ -50,7 +50,7 @@ fn blend_lookup_cost() {
     fundacad_geom::features::regrow::forget();
     let mut cache = fundacad_geom::cache::global().lock().unwrap();
     let t = Instant::now();
-    rebuild_result_cached(&doc, 0.1, &Map::new(), &NoWatch, &mut *cache);
+    rebuild_result_cached(&doc, 0.1, &Map::new(), &NoWatch, &mut cache);
     eprintln!("base rebuild: {:.1} ms", ms(t));
     blend_of_phase();
     for (i, d) in [0.6, 1.3, 2.1, 2.8, 3.5, 4.4].into_iter().enumerate() {
@@ -59,7 +59,7 @@ fn blend_lookup_cost() {
             "face": {"kind": "face", "by": "nearest", "point": BLEND, "body": "body1"},
             "distance": d, "operation": "join", "body": "body1"}));
         let t = Instant::now();
-        rebuild_result_cached(&raw, 0.1, &Map::new(), &NoWatch, &mut *cache);
+        rebuild_result_cached(&raw, 0.1, &Map::new(), &NoWatch, &mut cache);
         eprintln!("preview tick #{i} d {d}: {:.1} ms blend_of {}", ms(t), blend_of_phase());
     }
     drop(cache);

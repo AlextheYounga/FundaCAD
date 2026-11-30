@@ -432,7 +432,7 @@ fn body_with_a_through_hole() {
         let c = scale(t.iter().fold([0.0; 3], |s, &i| add(s, m.nodes[i as usize])), 0.25);
         assert!(c[0].hypot(c[1]) > 4.0 - 0.7, "element inside the hole at {c:?}");
     }
-    let mut ids: Vec<u32> = m.boundary_face.clone();
+    let mut ids: Vec<u32> = m.boundary_face;
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids, vec![0, 1, 2, 3, 4, 5, 6]);

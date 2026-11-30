@@ -171,7 +171,7 @@ extern "C" {
 /// scipy.spatial.Delaunay's triangles of 2D points, from the same Qhull run
 /// the same way (third_party/qhull/fc_delaunay.c).
 pub fn delaunay_2d(points: &[f64]) -> Result<Vec<u32>, String> {
-    if points.len() % 2 != 0 {
+    if !points.len().is_multiple_of(2) {
         return Err("points come as x, y pairs".into());
     }
     if points.len() / 2 > MAX_DELAUNAY_POINTS {

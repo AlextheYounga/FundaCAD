@@ -213,7 +213,7 @@ pub fn conic(shape: &Shape, edges: &[Shape], radius: f64, profile: f64) -> Resul
 /// faces inside the result on the faces that replaced them, which BRepCheck passes. Which answer folds depends on
 /// the body's orientation, so a folded one is built again without the one-shot cut, and refused if that folds too.
 /// `continuity` is 1, 2 or 3, the section's continuity with the faces.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn section(
     shape: &Shape,
     edges: &[Shape],
@@ -237,7 +237,7 @@ pub fn section(
     Ok(again)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn section_with(
     shape: &Shape,
     edges: &[Shape],

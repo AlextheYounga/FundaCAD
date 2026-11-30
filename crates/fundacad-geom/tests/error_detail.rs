@@ -61,7 +61,7 @@ fn an_oversized_fillet_reports_what_failed_where_and_how_long_it_took() {
 
     let mut report: Vec<Value> = r.diagnostics.iter().filter(|d| d["kind"] == "edgeOpFailed").cloned().collect();
     if let Some(failed) = report.first_mut().and_then(|d| d["failed"].as_array_mut()) {
-        failed.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        failed.sort_by_key(|a| a.to_string());
     }
     let mids = [[18.0, -14.0, 4.0], [18.0, 0.0, 4.0], [8.0, -14.0, 4.0], [8.0, 0.0, 4.0]];
     let want = json!({"feature_id": "b", "kind": "edgeOpFailed", "resolved": 4, "confidence": 0.0, "lossy": true,

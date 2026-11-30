@@ -345,7 +345,7 @@ fn face_anchor(ctx: &mut Ctx, f: &Hole, sel: &Value) -> FResult<(usize, [f64; 3]
     Ok((body, face.centroid().to_array(), face.normal().to_array(), tracked))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn drill(
     ctx: &mut Ctx,
     f: &Hole,

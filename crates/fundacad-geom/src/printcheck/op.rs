@@ -250,7 +250,7 @@ fn mesh_copies(chosen: &[&BuiltBody], watch: &dyn Watch) -> Result<Vec<fundacad_
         .map(|(b, c)| crate::mesh::MeshBody { shape: Some(c), owner_map: None, ..crate::reply::mesh_body(b) })
         .collect();
     let result = crate::mesh::mesh_result_watched(&meshed, TOLERANCE, &Map::new(), &mut |done, total| {
-        watch.meshing(done, total)
+        watch.meshing(done, total);
     });
     Ok(result
         .bodies

@@ -87,7 +87,7 @@ fn a_thread_joined_onto_a_lofted_tray_is_kept_not_refused() {
     let r = builder::rebuild(&doc, &raw, &NoWatch).expect("not cancelled");
     assert!(r.errors.is_empty(), "{:?}", r.errors.iter().map(|e| &e.message).collect::<Vec<_>>());
     let before: Value = {
-        let mut d = raw.clone();
+        let mut d = raw;
         d["features"].as_array_mut().expect("features").pop();
         d
     };

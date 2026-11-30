@@ -147,7 +147,6 @@ fn main() {
     let raw = corpus["documents"]
         .as_array()
         .and_then(|d| d.iter().find(|x| x["name"] == name.as_str()))
-        .map(|x| x["document"].clone())
-        .unwrap_or_else(|| panic!("no document named {name}"));
+        .map_or_else(|| panic!("no document named {name}"), |x| x["document"].clone());
     bench(&raw, name, runs);
 }

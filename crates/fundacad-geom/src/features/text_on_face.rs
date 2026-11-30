@@ -147,7 +147,7 @@ fn bezier(s: P, seg: &Seg, t: f64) -> DVec2 {
 }
 
 fn encode(c: &text::Contour, map: &Map, data: &mut Vec<f64>) {
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     data.push(c.segs.len() as f64);
     let mut start = c.start;
     for seg in &c.segs {
@@ -157,7 +157,7 @@ fn encode(c: &text::Contour, map: &Map, data: &mut Vec<f64>) {
             Seg::Cubic(c1, c2, e) => vec![start, c1, c2, e],
         };
         if map.affine {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             data.push((poles.len() - 1) as f64);
             for p in &poles {
                 let q = (map.f)(DVec2::from(*p));
@@ -165,10 +165,10 @@ fn encode(c: &text::Contour, map: &Map, data: &mut Vec<f64>) {
             }
         } else {
             let n: usize = if matches!(seg, Seg::Line(_)) { 8 } else { 12 };
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             data.extend([0.0, (n + 1) as f64]);
             for i in 0..=n {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let q = (map.f)(bezier(start, seg, i as f64 / n as f64));
                 data.extend([q.x, q.y]);
             }
@@ -306,7 +306,7 @@ pub fn handle(ctx: &mut Ctx, f: &TextOnFace) -> FResult {
     for g in &glyphs {
         for (outer, holes) in text::faces_of(g) {
             let mut data = Vec::new();
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             data.push((1 + holes.len()) as f64);
             encode(&g.contours[outer], &map, &mut data);
             for h in &holes {
@@ -397,7 +397,7 @@ pub fn face_anchor_result(
         Some((body, face)) => match Surface::at(&face, [point[0], point[1], point[2], 0.0, 0.0, 0.0]) {
             None => serde_json::json!({"reason": "the point is not on the face"}),
             Some(s) => {
-                #[allow(clippy::float_cmp)]
+                #[expect(clippy::float_cmp)]
                 let surface = match s.kind {
                     k if k == PLANE => "plane",
                     k if k == CYLINDER => "cylinder",

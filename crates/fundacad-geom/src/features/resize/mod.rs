@@ -212,7 +212,7 @@ pub fn describe(part: &Shape, face: &Shape) -> Option<ResizeInfo> {
         .into_iter()
         .find(|(d, _)| tangents.iter().any(|t| !left_behind(&s, std::slice::from_ref(*t), *d).is_empty()))
         .map(|(_, w)| w);
-    let run = if tangents.is_empty() { group.clone() } else { tangent_run(&FaceAdjacency::new(part), &group) };
+    let run = if tangents.is_empty() { group } else { tangent_run(&FaceAdjacency::new(part), &group) };
     let closed = !tangents.is_empty() && run::closed(part, &run, face);
     Some(ResizeInfo {
         kind,

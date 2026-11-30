@@ -68,7 +68,7 @@ struct TieBreak {
     reported: Option<f64>,
 }
 
-fn as_object<'v>(sel: &'v Value) -> FResult<&'v Map<String, Value>> {
+fn as_object(sel: &Value) -> FResult<&Map<String, Value>> {
     sel.as_object().ok_or_else(|| Fail::Internal("AttributeError".into()))
 }
 
@@ -471,7 +471,7 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn push(
         &mut self,
         kind: &str,

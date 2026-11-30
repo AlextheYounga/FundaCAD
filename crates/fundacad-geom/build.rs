@@ -1,12 +1,15 @@
 //! With the plugin host on, compile the vendored Qhull 2020.2 behind the
 //! kernel's `delaunay-2d` (third_party/qhull, the version scipy bundles).
 
+use std::env;
+use std::path;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var_os("CARGO_FEATURE_PLUGINS").is_none() {
+    if env::var_os("CARGO_FEATURE_PLUGINS").is_none() {
         return;
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/qhull");
+    let root = path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/qhull");
     let lib = root.join("src/libqhull_r");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut b = cc::Build::new();

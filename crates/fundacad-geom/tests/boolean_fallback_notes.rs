@@ -21,8 +21,7 @@ fn corpus_doc(name: &str) -> Value {
         .expect("documents")
         .iter()
         .find(|d| d["name"] == name)
-        .map(|d| d["document"].clone())
-        .unwrap_or_else(|| panic!("no corpus document called {name}"))
+        .map_or_else(|| panic!("no corpus document called {name}"), |d| d["document"].clone())
 }
 
 fn fallback_notes(r: &Rebuild) -> Vec<(String, String)> {

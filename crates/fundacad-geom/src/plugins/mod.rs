@@ -292,8 +292,7 @@ fn discover_in(roots: &[PluginRoot]) -> Vec<Declared> {
             let id = man
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                .map_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), str::to_owned);
             // The window names an installed plugin by its directory, which a manifest's own id need not match.
             let named = dir.file_name().unwrap_or_default().to_string_lossy();
             if off.contains(&id) || off.contains(named.as_ref()) || out.iter().any(|d| d.id == id) {

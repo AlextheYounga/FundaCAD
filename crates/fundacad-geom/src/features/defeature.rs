@@ -173,7 +173,7 @@ fn expand_blend_chain(shape: &Shape, seeds: &[Shape]) -> Vec<Shape> {
     let cap = WIDTH_FACTOR * seed_idx.iter().map(|&i| width_of(i)).fold(f64::NEG_INFINITY, f64::max);
     let patch_area_max = (cap / 2.0).powi(2);
     let mut chain: BTreeSet<usize> = seed_idx.iter().copied().collect();
-    let mut queue = seed_idx.clone();
+    let mut queue = seed_idx;
     while let Some(i) = queue.pop() {
         for (j, _) in neighbours_of(i) {
             if chain.contains(&j) || width_of(j) > cap {

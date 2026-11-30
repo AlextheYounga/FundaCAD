@@ -105,7 +105,7 @@ fn grid_cut() -> f64 {
 fn a_chamfer_too_large_for_a_grid_of_holes_offers_the_size_that_keeps_the_rims_apart() {
     let holes = grid();
     let refused = build(&plate(100.0, &holes, Some(1.5)));
-    let message = refused.errors.first().map(|e| e.message.as_str()).unwrap_or_else(|| panic!("1.5 built"));
+    let message = refused.errors.first().map_or_else(|| panic!("1.5 built"), |e| e.message.as_str());
     // The rims are 2 apart, so each chamfer may take 1.
     assert_eq!(offered(message), Some(1.0), "{message}");
 

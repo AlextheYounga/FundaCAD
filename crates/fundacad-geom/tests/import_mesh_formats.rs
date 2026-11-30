@@ -205,7 +205,7 @@ fn glb() -> Vec<u8> {
     let mut doc = gltf_json("");
     doc["buffers"][0].as_object_mut().unwrap().remove("uri");
     let mut js = serde_json::to_vec(&doc).unwrap();
-    while js.len() % 4 != 0 {
+    while !js.len().is_multiple_of(4) {
         js.push(b' ');
     }
     let bin = gltf_buffer();
@@ -585,7 +585,7 @@ fn a_broken_3ds_errors_instead_of_reading_past_its_chunks() {
     }
     // The point array claims 65535 points inside a chunk that holds eight.
     let at = good.windows(2).position(|w| w == [0x10, 0x41]).unwrap();
-    let mut lie = good.clone();
+    let mut lie = good;
     lie[at + 6..at + 8].copy_from_slice(&u16::MAX.to_le_bytes());
     let e = import_as(&write("lie.3ds", &lie), "3ds").unwrap_err();
     assert!(e.contains("points"), "{e}");

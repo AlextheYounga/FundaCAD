@@ -172,7 +172,7 @@ fn sample_by_deflection(
     let decimated = picks.len() < n;
     let mut out: Vec<[f64; 3]> = picks.iter().map(|&i| pts[i]).collect();
     let mut us: Vec<f64> = picks.iter().map(|&i| params[i]).collect();
-    if out.len() % 2 == 0 {
+    if out.len().is_multiple_of(2) {
         // The frontend names an edge by its index-middle point, stored in saved
         // selectors; an odd count keeps that point the parametric midpoint.
         let j = out.len() / 2;

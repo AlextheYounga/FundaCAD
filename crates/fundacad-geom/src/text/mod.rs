@@ -102,7 +102,7 @@ impl Contour {
         let mut pts = vec![self.start];
         for (s, seg) in self.pieces() {
             let n = if matches!(seg, Seg::Line(_)) { 1 } else { steps };
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             pts.extend((1..=n).map(|i| seg.at(s, i as f64 / n as f64)));
         }
         pts
@@ -291,7 +291,7 @@ fn lay_out(face: &Face<'_>, text: &str, size: f64, synthetic_italic: bool) -> Ve
             pen += adv * scale * squeeze;
         }
         let shift = -pen / 2.0;
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let base = -(row as f64) * spacing;
         for (id, x) in ids.iter().zip(pens) {
             let Some(id) = *id else { continue };
@@ -481,7 +481,7 @@ pub fn faces_of(g: &Glyph) -> Vec<(usize, Vec<usize>)> {
 }
 
 fn encode(contour: &Contour, data: &mut Vec<f64>) {
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     data.push(contour.segs.len() as f64);
     for (s, seg) in contour.pieces() {
         match *seg {
@@ -501,7 +501,7 @@ pub fn build_faces(glyphs: &[Glyph]) -> Vec<Shape> {
     for g in glyphs {
         for (outer, holes) in faces_of(g) {
             let mut data = Vec::new();
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             data.push((1 + holes.len()) as f64);
             encode(&g.contours[outer], &mut data);
             for h in &holes {
@@ -522,7 +522,7 @@ fn seg_length(s: P, seg: &Seg) -> f64 {
     let mut len = 0.0;
     let mut prev = s;
     for i in 1..=n {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let p = seg.at(s, f64::from(i) / f64::from(n));
         len += (p[0] - prev[0]).hypot(p[1] - prev[1]);
         prev = p;
@@ -578,10 +578,10 @@ fn polyline(c: &Contour, reverse: bool) -> Value {
         if len < 1e-9 {
             continue;
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation)]
         let n = ((len / 0.3) as i64 + 2).clamp(2, 24);
         for i in 0..n {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let p = seg_at_length(s, seg, i as f64 / n as f64);
             pts.push(json!([round4(p[0]), round4(p[1])]));
         }

@@ -1,7 +1,7 @@
 //! A file whose solids face into their material is turned outward where read, and the import says so. A
 //! stored solid stays as it is, saved face selectors carry its normal. Fixtures by tests/step/gen_inside_out.py.
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod unsound;
 
 use std::path::PathBuf;

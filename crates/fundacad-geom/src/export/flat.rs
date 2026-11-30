@@ -128,7 +128,7 @@ pub fn chain(segs: Vec<Seg>) -> Vec<Path2> {
         match &s {
             Seg::Circle { .. } => out.push(Path2 { segs: vec![s], closed: true }),
             Seg::Poly(p) if p.len() > 2 && near(p[0], p[p.len() - 1]) => {
-                out.push(Path2 { segs: vec![s], closed: true })
+                out.push(Path2 { segs: vec![s], closed: true });
             }
             _ => open.push(Some(s)),
         }

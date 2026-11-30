@@ -190,7 +190,7 @@ const MAC_ROMAN_HIGH: &str = "\u{c4}\u{c5}\u{c7}\u{c9}\u{d1}\u{d6}\u{dc}\u{e1}\u
 fn decode(n: &ttf_parser::name::Name<'_>) -> Option<String> {
     match (n.platform_id, n.encoding_id) {
         (PlatformId::Unicode, _) | (PlatformId::Windows, 0 | 1 | 10) => {
-            if n.name.len() % 2 != 0 {
+            if !n.name.len().is_multiple_of(2) {
                 return None;
             }
             let units: Vec<u16> = n.name.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
@@ -231,7 +231,7 @@ fn be16(d: &[u8], at: usize) -> Option<u16> {
 
 fn fixed(d: &[u8], at: usize) -> Option<f32> {
     let v = i32::from_be_bytes([*d.get(at)?, *d.get(at + 1)?, *d.get(at + 2)?, *d.get(at + 3)?]);
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     Some(v as f32 / 65536.0)
 }
 

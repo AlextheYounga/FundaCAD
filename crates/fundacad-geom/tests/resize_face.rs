@@ -172,7 +172,7 @@ fn bulged() -> Shape {
 fn a_bulged_end_shrunk_past_the_walls_narrows_the_slot() {
     let b1 = bulged();
     let f1 = face_at(&b1, [11.0, 0.0, 5.0]);
-    let out = built(run(&b1, &[f1.clone()], 1.5, true));
+    let out = built(run(&b1, std::slice::from_ref(&f1), 1.5, true));
     assert!(close(kernel::volume(&out), slot_volume(3.0), 1e-3), "{}", kernel::volume(&out));
     // Without the rule a stale strip of the r 3 surface is left inside the slot.
     match plain_cells(&b1, &f1, 1.5) {

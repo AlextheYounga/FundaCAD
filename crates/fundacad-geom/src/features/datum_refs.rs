@@ -181,7 +181,7 @@ fn lost(ctx: &mut Ctx, id: &str, (mut notes, missed): Lost, what: &str) {
             "code": "referenceNotFound",
         })),
         None if notes.is_empty() => {
-            ctx.advise(id, "referenceLost", format!("{what}: a reference no longer resolves, kept where it was"))
+            ctx.advise(id, "referenceLost", format!("{what}: a reference no longer resolves, kept where it was"));
         }
         None => {}
     }

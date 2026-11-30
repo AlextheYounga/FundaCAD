@@ -34,7 +34,7 @@ impl V {
     fn f(&self) -> f64 {
         match self {
             V::F(x) => *x,
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             V::I(i) => *i as f64,
             V::S(s) => s.trim().parse().unwrap_or(0.0),
         }
@@ -42,9 +42,9 @@ impl V {
     fn i(&self) -> i64 {
         match self {
             V::I(i) => *i,
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             V::F(x) => *x as i64,
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             V::S(s) => s.trim().parse::<i64>().unwrap_or_else(|_| s.trim().parse::<f64>().map_or(0, |x| x as i64)),
         }
     }
@@ -435,7 +435,7 @@ impl Out {
 
     /// `c + u cos t + v sin t` for `t` from `t0` over `sweep`, mapped by `m`: a circle or arc when the image stays
     /// round, else a B-spline ellipse or a fit spline. `ends` are the exact end points of a bulge.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn conic(
         &mut self,
         layer: &str,
@@ -479,10 +479,10 @@ impl Out {
             } else {
                 128
             };
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let h = TAU / n as f64;
             let k = 2.0 / ((4.0 + 2.0 * h.cos()) / 6.0 + (46.0 * (h / 2.0).cos() + 2.0 * (1.5 * h).cos()) / 48.0);
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let poles = (0..n)
                 .map(|i| {
                     let t = i as f64 * h;
@@ -491,9 +491,9 @@ impl Out {
                 .collect();
             self.push(layer, E::Bsp { poles, degree: 3, knots: Vec::new(), closed: true });
         } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
             let n = ((sweep.abs() / 6f64.to_radians()).ceil() as usize).max(8);
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let mut pts: Vec<P2> = (0..=n).map(|i| pt(t0 + sweep * i as f64 / n as f64)).collect();
             if let Some((a, b)) = ends {
                 pts[0] = xy(apply(m, a));
@@ -536,14 +536,14 @@ impl Out {
 
     fn triangles(&mut self, layer: &str, pts: &[[f64; 3]], faces: &[Vec<usize>]) {
         let (pos, idx) = self.meshes.entry(layer.to_string()).or_default();
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation)]
         let base = (pos.len() / 3) as u32;
         pos.extend(pts.iter().flatten());
         for f in faces {
             let f: Vec<usize> = f.iter().copied().filter(|&i| i < pts.len()).collect();
             for k in 1..f.len().saturating_sub(1) {
                 if f[0] != f[k] && f[k] != f[k + 1] && f[0] != f[k + 1] {
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_possible_truncation)]
                     idx.extend([f[0], f[k], f[k + 1]].map(|i| base + i as u32));
                     self.tris += 1;
                 }
@@ -655,7 +655,7 @@ impl Walker<'_> {
                 if vf & 64 != 0 {
                     pts.push(apply(m, v.p(10)));
                 } else if vf & 128 != 0 {
-                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                     let f: Vec<usize> = [71, 72, 73, 74]
                         .iter()
                         .map(|&c| v.i(c, 0).unsigned_abs() as usize)
@@ -734,7 +734,7 @@ impl Walker<'_> {
                 if self.out.full() {
                     break 'array;
                 }
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let step = translate([c as f64 * e.f(44, 0.0), r as f64 * e.f(45, 0.0), 0.0]);
                 self.walk(&block.ents, &mul(&mul(&head, &step), &tail), Some(layer));
             }
@@ -886,7 +886,7 @@ fn de_boor(u: &[f64], ctrl: &[[f64; 4]], p: usize, t: f64) -> [f64; 3] {
 }
 
 fn spline(out: &mut Out, layer: &str, m: &Mat, e: &Ent) {
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let p = e.i(71, 3).max(1) as usize;
     let knots = e.all_f(40);
     let weights = e.all_f(41);
@@ -913,7 +913,7 @@ fn spline(out: &mut Out, layer: &str, m: &Mat, e: &Ent) {
         let hom: Vec<[f64; 4]> = ctrl.iter().zip(&weights).map(|(q, w)| [q[0] * w, q[1] * w, q[2] * w, *w]).collect();
         let (a, b) = (knots[p], knots[ctrl.len()]);
         let n = (16 * (ctrl.len() - p)).clamp(16, 400);
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let pts = (0..=n).map(|i| xy(de_boor(&knots, &hom, p, a + (b - a) * i as f64 / n as f64))).collect();
         out.push(layer, E::Fit(pts));
         return;
@@ -934,7 +934,7 @@ impl Welder {
     fn new(tol: f64) -> Self {
         Welder { tol, cells: HashMap::new(), reps: Vec::new() }
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     fn cell(&self, p: P2) -> (i64, i64) {
         ((p[0] / self.tol).floor() as i64, (p[1] / self.tol).floor() as i64)
     }

@@ -382,7 +382,7 @@ pub fn chamfer(ctx: &mut Ctx, f: &Chamfer) -> FResult {
 static DRAFT_FELL_BACK: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
 
 fn fell_back_before(key: &str, size: f64) -> bool {
-    DRAFT_FELL_BACK.lock().map(|v| v.iter().any(|(k, at)| k == key && size >= *at)).unwrap_or(false)
+    DRAFT_FELL_BACK.lock().is_ok_and(|v| v.iter().any(|(k, at)| k == key && size >= *at))
 }
 
 fn remember_fell_back(key: String, size: f64) {
@@ -980,7 +980,7 @@ fn fold_error(name: &str) -> Fail {
 }
 
 /// `_blend_edges`: every selected edge of every body, assigned only once all built.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn blend_edges(
     ctx: &mut Ctx,
     fid: &str,

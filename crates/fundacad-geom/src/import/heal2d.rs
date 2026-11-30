@@ -356,7 +356,7 @@ impl Welder {
         Welder { tol, cells: HashMap::new(), reps: Vec::new() }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     fn snap(&mut self, p: P) -> (P, usize) {
         let (cx, cy) = ((p[0] / self.tol).floor() as i64, (p[1] / self.tol).floor() as i64);
         for dx in -1..=1 {

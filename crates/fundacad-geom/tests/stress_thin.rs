@@ -409,7 +409,7 @@ fn a_held_face_no_mesh_within_the_limit_carries_stays_on_the_first_mesh_with_its
         }))
     };
     let wide = nearest([0.0, 0.0, -BLOCK[2] / 2.0]);
-    let warned = study(json!([rib_top(), wide.clone()]));
+    let warned = study(json!([rib_top(), wide]));
     assert!(warned["warnings"].to_string().contains("got no elements"), "{warned}");
     let carried = study(json!([wide]));
     for field in ["size", "nodes", "elements"] {

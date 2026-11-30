@@ -25,7 +25,7 @@ fn a_closed_tetrahedron_has_no_open_edges() {
         face_ids: vec![0, 1, 2, 3],
     };
     assert_eq!(open_edges(&m), 0);
-    let mut flipped = m.clone();
+    let mut flipped = m;
     flipped.triangles[0] = [0, 1, 2];
     assert_eq!(open_edges(&flipped), 3);
 }

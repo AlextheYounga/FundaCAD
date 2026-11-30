@@ -25,10 +25,13 @@ pub fn default_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("FUNDACAD_BLOB_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let base = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
-        PathBuf::from(home).join(".local").join("share")
-    });
+    let base = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map_or_else(
+        || {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+            PathBuf::from(home).join(".local").join("share")
+        },
+        PathBuf::from,
+    );
     base.join("fundacad").join("blobs")
 }
 
@@ -101,7 +104,7 @@ fn atomic_write(dir: &Path, dest: &Path, data: &[u8]) -> std::io::Result<()> {
 pub const TRANSFER_CHUNK: u64 = 16 * 1024 * 1024;
 const MAX_BLOB: u64 = 8 << 30;
 
-fn hash_arg<'a>(req: &'a serde_json::Map<String, serde_json::Value>) -> Result<&'a str, String> {
+fn hash_arg(req: &serde_json::Map<String, serde_json::Value>) -> Result<&str, String> {
     req.get("hash")
         .and_then(serde_json::Value::as_str)
         .filter(|h| is_hash(h))

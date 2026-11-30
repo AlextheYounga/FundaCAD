@@ -125,7 +125,7 @@ fn a_slot_and_a_line_loop_merge_into_lines_and_arcs() {
 fn a_circle_overlapping_a_rectangle_leaves_an_arc_and_apart_they_stay_two() {
     let ents =
         json!([rect("r", (0.0, 0.0), (20.0, 10.0)), {"id": "c", "type": "circle", "radius": 5, "x": 20, "y": 5}]);
-    let f = faces(&ask("XY", ents.clone(), &["r", "c"]));
+    let f = faces(&ask("XY", ents, &["r", "c"]));
     assert_eq!(f.len(), 1);
     assert!(kinds(&f[0])[0].contains(&"arc".to_string()), "{:?}", kinds(&f[0]));
     assert_welded(&f[0]);

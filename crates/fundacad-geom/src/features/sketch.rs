@@ -104,7 +104,7 @@ fn resolve(ctx: &Ctx, e: &SketchEntity) -> FResult<Item> {
 
 /// Python's `round()` to an integer: ties to even.
 fn py_round(v: f64) -> i64 {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let r = v.round_ties_even() as i64;
     r
 }
@@ -264,7 +264,7 @@ fn expand_pattern(
                     if i == 0 && j == 0 {
                         continue;
                     }
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let (mut dx, mut dy) = (i as f64 * sx, j as f64 * sy);
                     if ang != 0.0 {
                         (dx, dy) = (dx * co - dy * si, dx * si + dy * co);
@@ -280,14 +280,14 @@ fn expand_pattern(
             let count = py_round(v(&p.count)?).max(1);
             let total = v(&p.angle)?;
             let full = total != 0.0 && (total.abs() - 360.0).abs() < 1e-6;
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let step = if full { total / count as f64 } else { total / (count - 1).max(1) as f64 }.to_radians();
             let (cx, cy) = (v(&p.cx)?, v(&p.cy)?);
             let srcs = sources(&p.sources);
             for k in 1..count {
                 for s in &srcs {
                     let id = did(&p.id);
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     out.extend(rotate(ctx, s, cx, cy, k as f64 * step, &id)?);
                 }
             }
@@ -297,7 +297,7 @@ fn expand_pattern(
             let (r, rad) = (v(&p.bcd)? / 2.0, v(&p.diameter)? / 2.0);
             let (cx, cy) = (v(&p.cx)?, v(&p.cy)?);
             for k in 0..count {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let a = (k as f64 / count as f64) * 2.0 * PI;
                 let id = did(&p.id);
                 out.push(Item {
@@ -314,7 +314,7 @@ fn expand_pattern(
             for i in 0..nx {
                 for j in 0..ny {
                     let id = did(&p.id);
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let (x, y) =
                         (cx + (i as f64 - (nx - 1) as f64 / 2.0) * sx, cy + (j as f64 - (ny - 1) as f64 / 2.0) * sy);
                     out.push(Item { id: Some(id), construction: false, ent: Ent::Circle { r: rad, x, y } });
@@ -330,7 +330,7 @@ fn expand_pattern(
             for q in -rings..=rings {
                 for rr in (-rings).max(-q - rings)..=rings.min(-q + rings) {
                     let id = did(&p.id);
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let (x, y) = (cx + s * (q as f64 + rr as f64 / 2.0), cy + h * rr as f64);
                     if honeycomb {
                         out.extend(hexagon_lines(x, y, rad, &id));
@@ -375,7 +375,7 @@ fn entity_edges(e: &Ent) -> FResult<Vec<Shape>> {
         Ent::Polygon { x, y, r, sides, angle } => {
             let n = py_round(*sides).max(3);
             let ang = angle.to_radians();
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let pts: Vec<[f64; 2]> = (0..n)
                 .map(|i| {
                     let t = ang + i as f64 / n as f64 * 2.0 * PI;
@@ -445,7 +445,7 @@ fn entity_edges(e: &Ent) -> FResult<Vec<Shape>> {
 fn polygon_points(x: f64, y: f64, r: f64, sides: f64, angle: f64) -> Vec<[f64; 2]> {
     let n = py_round(sides).max(3);
     let ang = angle.to_radians();
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     (0..n)
         .map(|i| {
             let t = ang + i as f64 / n as f64 * 2.0 * PI;
@@ -519,31 +519,24 @@ pub fn path_edge_json(e: &serde_json::Value) -> Option<Shape> {
         "line" => Ent::Line { a: [n("x1")?, n("y1")?], b: [n("x2")?, n("y2")?] },
         "arc" => Ent::Arc { a: [n("x1")?, n("y1")?], b: [n("x2")?, n("y2")?], m: [n("mx")?, n("my")?] },
         "circle" => Ent::Circle { r: n("radius")?, x: o("x"), y: o("y") },
-        "spline" => Ent::Spline(
-            e.get("points")
-                .and_then(serde_json::Value::as_array)
-                .map(|pts| {
-                    pts.iter()
-                        .map(|p| {
-                            Some([
-                                p.get("x").map(|v| crate::text::num_or_zero(Some(v)))?,
-                                p.get("y").map(|v| crate::text::num_or_zero(Some(v)))?,
-                            ])
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .unwrap_or(Some(Vec::new()))?,
-        ),
+        "spline" => {
+            Ent::Spline(e.get("points").and_then(serde_json::Value::as_array).map_or(Some(Vec::new()), |pts| {
+                pts.iter()
+                    .map(|p| {
+                        Some([
+                            p.get("x").map(|v| crate::text::num_or_zero(Some(v)))?,
+                            p.get("y").map(|v| crate::text::num_or_zero(Some(v)))?,
+                        ])
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })?)
+        }
         "bspline" => Ent::Bspline {
-            poles: e
-                .get("poles")
-                .and_then(serde_json::Value::as_array)
-                .map(|pts| {
-                    pts.iter()
-                        .map(|p| Some([crate::text::num_or_zero(p.get("x")), crate::text::num_or_zero(p.get("y"))]))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .unwrap_or(Some(Vec::new()))?,
+            poles: e.get("poles").and_then(serde_json::Value::as_array).map_or(Some(Vec::new()), |pts| {
+                pts.iter()
+                    .map(|p| Some([crate::text::num_or_zero(p.get("x")), crate::text::num_or_zero(p.get("y"))]))
+                    .collect::<Option<Vec<_>>>()
+            })?,
             degree: e.get("degree").and_then(serde_json::Value::as_f64),
             closed: e.get("closed").and_then(serde_json::Value::as_bool).unwrap_or(false),
             knots: e
@@ -1110,7 +1103,7 @@ pub fn sketch_outline_result(
         return fundacad_engine::error_result(&format!("no sketch '{sid}' in the document"));
     };
     let ctx = Ctx::with_params(&doc);
-    let reply = outline(&ctx, f, &ids).and_then(|faces| {
+    let reply = outline(&ctx, f, &ids).map(|faces| {
         let frame = outline_frame(req, f, watch);
         let faces: Vec<Value> = faces
             .into_iter()
@@ -1129,7 +1122,7 @@ pub fn sketch_outline_result(
                 })
             })
             .collect();
-        Ok(serde_json::json!({"faces": faces}))
+        serde_json::json!({"faces": faces})
     });
     match reply {
         Ok(v) => fundacad_protocol::JobResult::Json(v.as_object().cloned().unwrap_or_default()),
@@ -1219,12 +1212,12 @@ fn inside_point_grid(
     let (w, h) = (b[3] - b[0], b[4] - b[1]);
     let mut runs: Vec<(f64, [f64; 2])> = Vec::new();
     for k in 0..lines {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let y = b[1] + h * (k as f64 + 0.5) / lines as f64;
         // The first and last qualifying sample of each run.
         let mut run: Option<(f64, f64)> = None;
         for i in 0..=steps + 1 {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let x = b[0] + w * i as f64 / steps as f64;
             if i <= steps && good(x, y) {
                 run = Some(run.map_or((x, x), |(x0, _)| (x0, x)));
@@ -1245,7 +1238,7 @@ fn areas(items: &[&Item]) -> FResult<Vec<Shape>> {
     for it in items {
         match &it.ent {
             Ent::Rect { w, h, x, y, angle } if *w > 0.0 && *h > 0.0 => {
-                faces.push(kernel::face_rect(*x, *y, *w, *h, *angle)?)
+                faces.push(kernel::face_rect(*x, *y, *w, *h, *angle)?);
             }
             Ent::Circle { r, .. } if *r > 0.0 => {
                 if let Some(e) = entity_edges(&it.ent)?.first() {
