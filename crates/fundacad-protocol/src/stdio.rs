@@ -1,15 +1,17 @@
 //! Framing on the engine worker's stdin and stdout: `[u32 LE payload_len][u8 kind][payload]`, kind 1 is UTF-8 JSON
 //! text, kind 2 a binary reply frame. It mirrors WebSocket messages one to one so the app relays without parsing.
 
+use crate::frame;
+use io::{ErrorKind, Read, Write};
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io;
 
 pub const KIND_TEXT: u8 = 1;
 pub const KIND_BINARY: u8 = 2;
 
 /// Equal to the WebSocket cap. Anything past it is refused before allocating.
-pub const MAX_PAYLOAD: usize = crate::frame::MAX_FRAME;
+pub const MAX_PAYLOAD: usize = frame::MAX_FRAME;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -45,7 +47,8 @@ pub fn write_message<W: Write>(w: &mut W, msg: &Message) -> io::Result<()> {
         return Err(invalid(format!("message of {} bytes is over the {} byte limit", payload.len(), MAX_PAYLOAD)));
     }
     let mut prefix = [0u8; 5];
-    prefix[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    let length = u32::try_from(payload.len()).map_err(|_| invalid("message length exceeds the wire format"))?;
+    prefix[..4].copy_from_slice(&length.to_le_bytes());
     prefix[4] = msg.kind();
     w.write_all(&prefix)?;
     w.write_all(payload)?;

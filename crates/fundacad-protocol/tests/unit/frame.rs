@@ -27,7 +27,7 @@ fn frame_layout_decodes() {
     let bufs = header["result"]["$buffers"].as_array().expect("buffers");
     let lens: Vec<u64> = bufs.iter().map(|b| b["len"].as_u64().unwrap_or(0)).collect();
     assert_eq!(lens, vec![9, 3, 1, 9, 2]);
-    off += 4 * lens.iter().sum::<u64>() as usize;
+    off += 4 * usize::try_from(lens.iter().sum::<u64>()).unwrap();
     assert_eq!(off, frame.len());
     let edges = &header["result"]["bodies"][0]["edges"];
     assert_eq!(edges["smooth"], json!([1]));
@@ -53,7 +53,7 @@ fn too_large_refuses() {
     let msg = reply_bytes(&json!("r"), &JobResult::Mesh(res), true, &limits);
     match msg {
         Message::Text(t) => {
-            assert!(t.contains("too detailed to display: the rebuilt geometry"))
+            assert!(t.contains("too detailed to display: the rebuilt geometry"));
         }
         Message::Binary(_) => panic!("expected an error"),
     }

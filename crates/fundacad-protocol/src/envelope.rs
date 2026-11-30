@@ -71,10 +71,18 @@ pub fn building(id: &Value, feature: i64, meshed: i64, mesh_total: i64) -> Strin
 
 /// A `building` frame that also says which [`crate::build_phase`] the job is in. `feature` is the feature
 /// running, -1 outside the feature phase, and the mesh counters are -1 outside the meshing phase.
-pub fn building_in(id: &Value, phase: i64, feature: i64, meshed: i64, mesh_total: i64) -> String {
+#[derive(Debug, Clone, Copy)]
+pub struct BuildProgress {
+    pub phase: i64,
+    pub feature: i64,
+    pub meshed: i64,
+    pub mesh_total: i64,
+}
+
+pub fn building_in(id: &Value, progress: BuildProgress) -> String {
     pyjson::to_string(&json!({
-        "id": id, "status": "building", "phase": phase, "feature": feature,
-        "meshed": meshed, "meshTotal": mesh_total,
+        "id": id, "status": "building", "phase": progress.phase, "feature": progress.feature,
+        "meshed": progress.meshed, "meshTotal": progress.mesh_total,
     }))
 }
 

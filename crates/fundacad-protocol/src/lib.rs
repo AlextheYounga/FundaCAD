@@ -13,4 +13,4 @@ pub mod stream;
 pub use body::{Edge, FullBody, JobResult, MeshResult, WireBody};
 pub use frame::{Limits, TooLarge, CHUNK_TARGET_BYTES, MAX_FRAME};
 pub use stdio::{message_id, read_message, write_message, Message};
-pub use stream::{send_reply, CancelToken, Reply, ReplyOptions};
+pub use stream::{send_reply, CancelToken, Reply, ReplyOptions, SendRequest, StreamRequest};

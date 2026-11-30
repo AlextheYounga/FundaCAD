@@ -15,7 +15,7 @@ fn shapes() {
         r#"{"id": "r1", "status": "building", "feature": 3, "meshed": -1, "meshTotal": -1}"#
     );
     assert_eq!(
-        building_in(&id, 3, -1, 5, 12),
+        building_in(&id, BuildProgress { phase: 3, feature: -1, meshed: 5, mesh_total: 12 }),
         r#"{"id": "r1", "status": "building", "phase": 3, "feature": -1, "meshed": 5, "meshTotal": 12}"#
     );
     assert_eq!(

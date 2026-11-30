@@ -39,7 +39,7 @@ fn ids_from_both_kinds() {
     let text = Message::Text(r#"{"op": "rebuild", "big": [1, 2, {"id": "inner"}], "id": "r7"}"#.into());
     assert_eq!(message_id(&text), Some(json!("r7")));
     let header = br#"{"id": 12, "ok": true}"#;
-    let mut frame = (header.len() as u32).to_le_bytes().to_vec();
+    let mut frame = u32::try_from(header.len()).unwrap().to_le_bytes().to_vec();
     frame.extend_from_slice(header);
     frame.extend_from_slice(&[0, 0, 1, 2, 3, 4]);
     assert_eq!(message_id(&Message::Binary(frame)), Some(json!(12)));

@@ -134,7 +134,11 @@ impl Stream {
         let seq = self.next;
         let fin = seq == self.chunks.len();
         let bodies = &self.result.bodies[range];
-        match frame::encode_stream_chunk(&self.id, &self.sid, seq, fin, bodies, &self.limits) {
+        match frame::encode_stream_chunk(
+            &frame::StreamIdentity { id: &self.id, sid: &self.sid, sequence: seq, final_frame: fin },
+            bodies,
+            &self.limits,
+        ) {
             Ok(bytes) => {
                 if fin {
                     self.done = true;
@@ -152,15 +156,22 @@ impl Stream {
 /// `_stream_binary_reply`: frame 0 carries every non-body field and the manifest, frames 1..N contiguous slices of
 /// the bodies. Non-final frames have `status: "chunk"` and no `ok`, the final one `ok: true`. The head is cap-checked
 /// here before anything is sent, so a head over the cap is still an ordinary error reply.
-pub fn stream_reply(
-    id: Value,
-    result: MeshResult,
-    sid: String,
-    cancel: Option<CancelToken>,
-    limits: Limits,
-) -> Result<Reply, frame::TooLarge> {
+pub struct StreamRequest {
+    pub id: Value,
+    pub result: MeshResult,
+    pub sid: String,
+    pub cancel: Option<CancelToken>,
+    pub limits: Limits,
+}
+
+pub fn stream_reply(request: StreamRequest) -> Result<Reply, frame::TooLarge> {
+    let StreamRequest { id, result, sid, cancel, limits } = request;
     let chunks = chunk_bodies(&result.bodies, limits.chunk_target);
-    let head = frame::encode_stream_head(&id, &sid, &result, chunks.is_empty(), &limits)?;
+    let head = frame::encode_stream_head(
+        &frame::StreamIdentity { id: &id, sid: &sid, sequence: 0, final_frame: chunks.is_empty() },
+        &result,
+        &limits,
+    )?;
     Ok(Reply {
         state: State::Stream(Box::new(Stream {
             id,
@@ -178,17 +189,20 @@ pub fn stream_reply(
 
 /// `_send_reply`: stream when the client opted into chunked binary frames and the result is a successful mesh reply,
 /// a single message otherwise. Every such reply streams, not only large ones, so the multi-frame path runs constantly.
-pub fn send_reply(
-    id: Value,
-    result: JobResult,
-    opts: ReplyOptions,
-    cancel: Option<CancelToken>,
-    limits: Limits,
-) -> Reply {
+pub struct SendRequest {
+    pub id: Value,
+    pub result: JobResult,
+    pub options: ReplyOptions,
+    pub cancel: Option<CancelToken>,
+    pub limits: Limits,
+}
+
+pub fn send_reply(request: SendRequest) -> Reply {
+    let SendRequest { id, result, options: opts, cancel, limits } = request;
     match result {
         JobResult::Mesh(m) if opts.chunked && opts.binary && !m.is_error_or_resync() => {
             let n_bodies = m.bodies.len();
-            match stream_reply(id.clone(), m, new_stream_id(), cancel, limits) {
+            match stream_reply(StreamRequest { id: id.clone(), result: m, sid: new_stream_id(), cancel, limits }) {
                 Ok(reply) => reply,
                 Err(over) => single(Message::Text(frame::too_large_error(&id, over.size, n_bodies, &limits))),
             }

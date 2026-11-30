@@ -2,11 +2,14 @@
 //! A mesh array in the header is `{"$buf": i}`, indexing `result.$buffers[i] = {"dtype", "len"}`, len in elements.
 //! Both dtypes are 4 bytes wide so the one header pad aligns every buffer, a wider one needs per-buffer padding.
 
-use crate::body::{Edge, FullBody, JobResult, MeshResult, WireBody, F32, U32};
+use crate::body;
 use crate::envelope;
 use crate::pyjson;
 use crate::stdio::Message;
+use body::{Edge, FullBody, JobResult, MeshResult, WireBody, F32, U32};
 use serde_json::{json, Map, Value};
+use std::collections;
+use std::mem;
 
 /// The largest frame accepted or emitted. A DoS control on the engine's socket,
 /// mirrored in `client.ts` as `MAX_MESSAGE_BYTES`; raise it only with that in mind.
@@ -60,7 +63,7 @@ impl BufSrc<'_> {
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLarge> {
         match self {
             BufSrc::F32(v) => write_f32(v, out),
             BufSrc::U32(v) => write_u32(v, out),
@@ -71,10 +74,12 @@ impl BufSrc<'_> {
             }
             BufSrc::EdgeCounts(edges) => {
                 for e in *edges {
-                    out.extend_from_slice(&(e.points.len() as u32).to_le_bytes());
+                    let count = u32::try_from(e.points.len()).map_err(|_| TooLarge { size: usize::MAX })?;
+                    out.extend_from_slice(&count.to_le_bytes());
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -129,7 +134,7 @@ fn pack_edges<'a>(body: &'a FullBody, p: &mut Packer<'a>) -> Value {
         .edges
         .iter()
         .enumerate()
-        .filter_map(|(i, e)| e.curvature.map(|[k, c]| json!([i, crate::body::f32_value(k), crate::body::f32_value(c)])))
+        .filter_map(|(i, e)| e.curvature.map(|[k, c]| json!([i, body::f32_value(k), body::f32_value(c)])))
         .collect();
     if !curved.is_empty() {
         out.insert("curvature".into(), Value::Array(curved));
@@ -174,11 +179,12 @@ fn frame_bytes(envelope: &Value, bufs: &[BufSrc<'_>], max_frame: usize) -> Resul
         return Err(TooLarge { size: total });
     }
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    let header_len = u32::try_from(header.len()).map_err(|_| TooLarge { size: total })?;
+    out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(header.as_bytes());
     out.resize(out.len() + pad, 0);
     for b in bufs {
-        b.write(&mut out);
+        b.write(&mut out)?;
     }
     Ok(out)
 }
@@ -194,40 +200,43 @@ pub fn encode_binary_reply(id: &Value, res: &MeshResult, limits: &Limits) -> Res
 }
 
 /// One frame of a chunked stream, `{"id", "stream", "ok"|"status", "result"}`.
-fn stream_envelope(id: &Value, sid: &str, seq: usize, fin: bool, result: Map<String, Value>) -> Value {
+pub(crate) struct StreamIdentity<'a> {
+    pub id: &'a Value,
+    pub sid: &'a str,
+    pub sequence: usize,
+    pub final_frame: bool,
+}
+
+fn stream_envelope(identity: &StreamIdentity<'_>, result: Value) -> Value {
+    let StreamIdentity { id, sid, sequence, final_frame } = identity;
     let mut env = Map::new();
-    env.insert("id".into(), id.clone());
-    env.insert("stream".into(), json!({"sid": sid, "seq": seq, "final": fin}));
-    if fin {
+    env.insert("id".into(), (*id).clone());
+    env.insert("stream".into(), json!({"sid": sid, "seq": sequence, "final": final_frame}));
+    if *final_frame {
         env.insert("ok".into(), Value::Bool(true));
     } else {
         env.insert("status".into(), Value::from("chunk"));
     }
-    env.insert("result".into(), Value::Object(result));
+    env.insert("result".into(), result);
     Value::Object(env)
 }
 
 /// The head frame, seq 0: every non-body field plus the manifest.
 pub(crate) fn encode_stream_head(
-    id: &Value,
-    sid: &str,
+    identity: &StreamIdentity<'_>,
     res: &MeshResult,
-    fin: bool,
     limits: &Limits,
 ) -> Result<Vec<u8>, TooLarge> {
     let mut head = res.fields.clone();
     head.shift_remove("bodies");
     let manifest = res.bodies.iter().map(|b| Value::Object(b.manifest_entry())).collect();
     head.insert("manifest".into(), Value::Array(manifest));
-    frame_bytes(&stream_envelope(id, sid, 0, fin, head), &[], limits.max_frame)
+    frame_bytes(&stream_envelope(identity, Value::Object(head)), &[], limits.max_frame)
 }
 
 /// Frame `seq` of a stream, carrying a contiguous slice of the bodies.
 pub(crate) fn encode_stream_chunk(
-    id: &Value,
-    sid: &str,
-    seq: usize,
-    fin: bool,
+    identity: &StreamIdentity<'_>,
     bodies: &[WireBody],
     limits: &Limits,
 ) -> Result<Vec<u8>, TooLarge> {
@@ -235,7 +244,7 @@ pub(crate) fn encode_stream_chunk(
     let mut result = Map::new();
     result.insert("bodies".into(), Value::Array(pack_bodies(bodies, &mut p)));
     result.insert("$buffers".into(), p.meta());
-    frame_bytes(&stream_envelope(id, sid, seq, fin, result), &p.bufs, limits.max_frame)
+    frame_bytes(&stream_envelope(identity, Value::Object(result)), &p.bufs, limits.max_frame)
 }
 
 /// `sysmem.describe`: a human size for an error message, "1.8 GiB".
@@ -254,7 +263,7 @@ fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -294,7 +303,7 @@ pub fn body_too_large_error(id: &Value, chunk: &[WireBody], size: usize, limits:
             worst = Some(b);
         }
     }
-    let label = worst.map(|w| label_of(w.fields())).unwrap_or_else(|| "a body".into());
+    let label = worst.map_or_else(|| "a body".into(), |w| label_of(w.fields()));
     eprintln!(
         "[rebuild] body {label:?} alone is {}, over the {} frame cap",
         describe_size(size),
@@ -359,7 +368,7 @@ pub fn decode_frame_raw(bytes: &[u8]) -> Result<(Value, Vec<Buf>), String> {
     let word = |at: usize| -> Result<[u8; 4], String> {
         bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).ok_or_else(|| "the frame ends early".to_string())
     };
-    let hl = u32::from_le_bytes(word(0)?) as usize;
+    let hl = usize::try_from(u32::from_le_bytes(word(0)?)).map_err(|e| e.to_string())?;
     let head = bytes.get(4..4 + hl).ok_or("the frame header ends early")?;
     let mut env: Value = serde_json::from_slice(head).map_err(|e| e.to_string())?;
     let Some(result) = env.get_mut("result").and_then(Value::as_object_mut) else {
@@ -371,9 +380,12 @@ pub fn decode_frame_raw(bytes: &[u8]) -> Result<(Value, Vec<Buf>), String> {
     let mut at = 4 + hl + (4 - hl % 4) % 4;
     let mut bufs = Vec::with_capacity(meta.len());
     for m in &meta {
-        let len = m.get("len").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let raw = bytes.get(at..at + len * 4).ok_or("the frame ends early")?;
-        at += len * 4;
+        let len = m.get("len").and_then(Value::as_u64).ok_or("invalid buffer length")?;
+        let len = usize::try_from(len).map_err(|e| e.to_string())?;
+        let byte_len = len.checked_mul(4).ok_or("buffer length overflows")?;
+        let end = at.checked_add(byte_len).ok_or("buffer end overflows")?;
+        let raw = bytes.get(at..end).ok_or("the frame ends early")?;
+        at = end;
         let words = raw.chunks_exact(4).map(|w| [w[0], w[1], w[2], w[3]]);
         bufs.push(if m.get("dtype").and_then(Value::as_str) == Some(F32) {
             Buf::F32(words.map(f32::from_le_bytes).collect())
@@ -402,8 +414,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Value, String> {
         })
         .collect();
     let mut take = |v: &Value| -> Option<Vec<Value>> {
-        let k = v.get("$buf")?.as_u64()? as usize;
-        bufs.get_mut(k).map(std::mem::take)
+        let k = usize::try_from(v.get("$buf")?.as_u64()?).ok()?;
+        bufs.get_mut(k).map(mem::take)
     };
     for body in result.get_mut("bodies").and_then(Value::as_array_mut).into_iter().flatten() {
         let Some(b) = body.as_object_mut() else { continue };
@@ -417,9 +429,9 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Value, String> {
         };
         let pts = packed.get("$pts").and_then(&mut take).unwrap_or_default();
         let counts = packed.get("$counts").and_then(&mut take).unwrap_or_default();
-        let smooth: std::collections::HashSet<u64> =
+        let smooth: collections::HashSet<u64> =
             packed.get("smooth").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-        let curved: std::collections::HashMap<u64, Value> = packed
+        let curved: collections::HashMap<u64, Value> = packed
             .get("curvature")
             .and_then(Value::as_array)
             .into_iter()
@@ -430,7 +442,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Value, String> {
         let mut next = pts.chunks_exact(3);
         let mut edges = Vec::with_capacity(counts.len());
         for (i, n) in counts.iter().enumerate() {
-            let n = n.as_u64().unwrap_or(0) as usize;
+            let n = n.as_u64().ok_or("invalid edge point count")?;
+            let n = usize::try_from(n).map_err(|e| e.to_string())?;
             let points: Vec<Value> = next.by_ref().take(n).map(|p| Value::Array(p.to_vec())).collect();
             let mut em = Map::new();
             em.insert("points".into(), Value::Array(points));

@@ -1,8 +1,10 @@
 //! JSON text exactly as Python's default `json.dumps` writes it, so a reply compares byte for byte with the Python one:
 //! `", "` and `": "` separators, `ensure_ascii` (non-ASCII and DEL as `\uXXXX`) and `repr` floats (`1e-05`, `1.0`).
 
+use fmt::Write as _;
 use serde_json::{Map, Number, Value};
-use std::fmt::Write as _;
+use std::fmt;
+use std::iter;
 
 pub fn to_string(v: &Value) -> String {
     let mut out = String::new();
@@ -91,10 +93,10 @@ pub fn write_float(out: &mut String, f: f64) {
         }
         let _ = write!(out, "e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
     } else if exp >= 0 {
-        let int_len = exp as usize + 1;
+        let int_len = usize::try_from(exp.unsigned_abs()).unwrap_or_default() + 1;
         if digits.len() <= int_len {
             out.push_str(&digits);
-            out.extend(std::iter::repeat('0').take(int_len - digits.len()));
+            out.extend(iter::repeat('0').take(int_len - digits.len()));
             out.push_str(".0");
         } else {
             out.push_str(&digits[..int_len]);
@@ -103,7 +105,8 @@ pub fn write_float(out: &mut String, f: f64) {
         }
     } else {
         out.push_str("0.");
-        out.extend(std::iter::repeat('0').take((-exp - 1) as usize));
+        let padding = usize::try_from(exp.unsigned_abs() - 1).unwrap_or_default();
+        out.extend(iter::repeat('0').take(padding));
         out.push_str(&digits);
     }
 }
@@ -159,13 +162,16 @@ pub fn g_format(v: f64) -> String {
             "-inf".into()
         };
     }
+    // A finite f64 has a decimal exponent between -324 and 308.
+    #[expect(clippy::cast_possible_truncation)]
     let exp = v.abs().log10().floor() as i32;
     if exp < -4 || exp >= 6 {
         let mantissa = trim_zeros(&format!("{:.5}", v / 10f64.powi(exp)));
         let sign = if exp < 0 { '-' } else { '+' };
         return format!("{mantissa}e{sign}{:02}", exp.abs());
     }
-    trim_zeros(&format!("{:.*}", (5 - exp).max(0) as usize, v))
+    let precision = usize::try_from((5 - exp).max(0)).unwrap_or_default();
+    trim_zeros(&format!("{:.*}", precision, v))
 }
 
 fn trim_zeros(s: &str) -> String {

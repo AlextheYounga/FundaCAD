@@ -35,7 +35,9 @@ fn stream_shape() {
         MeshResult { fields: Map::new(), bodies: vec![full("a", 1), full("b", 1), WireBody::stub("s", "S", "x")] };
     let limits = Limits { max_frame: 1 << 20, chunk_target: 300 };
     let msgs: Vec<Message> =
-        stream_reply(json!("r"), res, "sid".into(), None, limits).map(Iterator::collect).unwrap_or_default();
+        stream_reply(StreamRequest { id: json!("r"), result: res, sid: "sid".into(), cancel: None, limits })
+            .map(Iterator::collect)
+            .unwrap_or_default();
     assert_eq!(msgs.len(), 4);
     let heads: Vec<Value> = msgs
         .iter()
@@ -54,13 +56,13 @@ fn stream_shape() {
 #[test]
 fn empty_stream_is_one_final_head() {
     let res = MeshResult::default();
-    let msgs: Vec<Message> = send_reply(
-        json!("r"),
-        JobResult::Mesh(res),
-        ReplyOptions { binary: true, chunked: true },
-        None,
-        Limits::default(),
-    )
+    let msgs: Vec<Message> = send_reply(SendRequest {
+        id: json!("r"),
+        result: JobResult::Mesh(res),
+        options: ReplyOptions { binary: true, chunked: true },
+        cancel: None,
+        limits: Limits::default(),
+    })
     .collect();
     assert_eq!(msgs.len(), 1);
     match &msgs[0] {
@@ -74,13 +76,13 @@ fn cancel_between_chunks() {
     let token = CancelToken::new();
     let res = MeshResult { fields: Map::new(), bodies: vec![full("a", 1), full("b", 1)] };
     let limits = Limits { max_frame: 1 << 20, chunk_target: 1 };
-    let mut reply = send_reply(
-        json!("r"),
-        JobResult::Mesh(res),
-        ReplyOptions { binary: true, chunked: true },
-        Some(token.clone()),
+    let mut reply = send_reply(SendRequest {
+        id: json!("r"),
+        result: JobResult::Mesh(res),
+        options: ReplyOptions { binary: true, chunked: true },
+        cancel: Some(token.clone()),
         limits,
-    );
+    });
     assert!(matches!(reply.next(), Some(Message::Binary(_))));
     assert!(matches!(reply.next(), Some(Message::Binary(_))));
     token.cancel();
