@@ -119,7 +119,11 @@ locator and no container.
   returns functions: `createToolBusy(e)`, `createFeatureStarters({...})`,
   `installViewportWiring(e)`.
 - **Vue components** get the engine through `useEngine()` and talk to each other
-  through Pinia stores, which carry primitives and ids, never engine objects.
+  through Pinia stores. A store carries UI state: primitives and ids by default,
+  and a non-primitive (a component, a callback, a request, a Three.js object) only
+  behind `markRaw`, so Vue never proxies it (`stores/dialogs.ts`,
+  `stores/sketchAnnotations.ts`, `stores/toasts.ts`). The document is never store
+  state; components read it through the bridge (`app/useDoc.ts`).
 
 UI work, a plugin's included, follows [DESIGN.md](DESIGN.md): the glass, the tokens and the shared classes every screen is built from.
 
