@@ -1,0 +1,390 @@
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+
+use super::draw::{dropped, format_number, number_of, stepped};
+use super::{
+    flatten, parse, ButtonStyle, ChoiceStyle, Kind, Node, NumKind, Strings, SummaryRow, Tone, MAX_DEPTH,
+    MAX_DRAG_LABEL, MAX_NODES, MAX_TREE_BYTES,
+};
+
+fn values(v: Value) -> Map<String, Value> {
+    v.as_object().unwrap().clone()
+}
+
+#[test]
+fn every_node_of_the_table_reads() {
+    let tree = json!({"type": "column", "id": "root", "children": [
+        {"type": "section", "id": "s", "title": "t.s", "collapsed": true, "children": [
+            {"type": "row", "id": "r", "children": [{"type": "label", "id": "l", "text": "t.l", "tone": "warn"}]}
+        ]},
+        {"type": "help", "id": "h", "text": "t.h"},
+        {"type": "number", "id": "n", "label": "t.n", "field": "depth", "kind": "length", "min": 0, "max": 5, "step": 0.5, "bindable": true, "default": 1},
+        {"type": "slider", "id": "sl", "label": "t.sl", "field": "amp", "min": 0, "max": 1},
+        {"type": "choice", "id": "c", "label": "t.c", "field": "kind", "style": "segmented", "options": [{"value": "a", "label": "t.a"}]},
+        {"type": "toggle", "id": "tg", "label": "t.tg", "field": "invert"},
+        {"type": "text", "id": "tx", "label": "t.tx", "field": "key", "secret": true},
+        {"type": "target", "id": "tr", "label": "t.tr", "field": "faces", "pick": "edges", "min": 1},
+        {"type": "file", "id": "f", "label": "t.f", "field": "img", "filter": ["png"]},
+        {"type": "button", "id": "b", "label": "t.b", "style": "danger"},
+        {"type": "list", "id": "li", "items": [{"id": "1", "label": "One", "detail": "d"}], "selected": "1", "reorder": true},
+        {"type": "grid", "id": "g", "items": []},
+        {"type": "image", "id": "im", "asset": "a.png"},
+        {"type": "progress", "id": "p", "value": 2.0, "label": "t.p"}
+    ]});
+    let root = parse(&tree.to_string()).unwrap();
+    assert_eq!(root.children().len(), 14);
+    let Kind::Section { collapsed: true, children, .. } = &root.children()[0].kind else { panic!() };
+    let Kind::Label { tone: Tone::Warn, .. } = &children[0].children()[0].kind else { panic!() };
+    let Kind::Number { kind: NumKind::Length, step: Some(s), bindable: true, .. } = root.children()[2].kind else {
+        panic!()
+    };
+    assert_eq!(s, 0.5);
+    let Kind::List { grid: true, .. } = root.children()[11].kind else { panic!() };
+    let Kind::Progress { value } = root.children()[13].kind else { panic!() };
+    assert_eq!(value, 1.0, "progress is clamped");
+}
+
+#[test]
+fn unknown_types_and_keys_are_refused() {
+    assert!(parse(r#"{"type":"column","id":"r"}"#).is_ok());
+    assert!(parse(r#"{"type":"webview","id":"r"}"#).unwrap_err().contains("unknown type"));
+    assert!(parse(r#"{"type":"label","id":"r","text":"x","color":"red"}"#).unwrap_err().contains("unknown key"));
+    assert!(parse(r#"{"type":"label","id":"r","text":"x","tone":"loud"}"#).unwrap_err().contains("not known"));
+    assert!(parse(r#"{"type":"target","id":"r","label":"l","field":"f","pick":"vertices"}"#).is_err());
+}
+
+#[test]
+fn ids_are_required_and_unique() {
+    assert!(parse(r#"{"type":"column"}"#).unwrap_err().contains("needs `id`"));
+    let twice = r#"{"type":"column","id":"a","children":[{"type":"column","id":"a"}]}"#;
+    assert!(parse(twice).unwrap_err().contains("used twice"));
+}
+
+#[test]
+fn fields_and_buttons_need_an_accessible_label() {
+    assert!(parse(r#"{"type":"button","id":"b","label":"go"}"#).is_ok());
+    for ty in ["button", "toggle", "number", "text", "target", "file"] {
+        let mut j = json!({"type": ty, "id": "x", "field": "f"});
+        if ty == "button" {
+            j.as_object_mut().unwrap().remove("field");
+        }
+        let j = j.to_string();
+        assert!(parse(&j).unwrap_err().contains("accessible"), "{ty}");
+    }
+    assert!(parse(r#"{"type":"label","id":"l","text":"plain"}"#).is_ok(), "a caption is its own label");
+}
+
+#[test]
+fn number_limits_are_checked() {
+    let n = |extra: Value| {
+        let mut j = json!({"type": "number", "id": "n", "label": "l", "field": "f"});
+        j.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        parse(&j.to_string())
+    };
+    assert!(n(json!({"min": 1, "max": 2})).is_ok());
+    assert!(n(json!({"min": 3, "max": 2})).unwrap_err().contains("min is above max"));
+    assert!(n(json!({"step": 0})).unwrap_err().contains("step"));
+    assert!(n(json!({"min": "1"})).is_err());
+    assert!(parse(r#"{"type":"slider","id":"s","label":"l","field":"f","min":0}"#)
+        .unwrap_err()
+        .contains("min and max"));
+}
+
+#[test]
+fn a_choice_needs_options() {
+    let base = r#"{"type":"choice","id":"c","label":"l","field":"f","options":[]}"#;
+    assert!(parse(base).unwrap_err().contains("no options"));
+    let no_value = r#"{"type":"choice","id":"c","label":"l","field":"f","options":[{"label":"x"}]}"#;
+    assert!(parse(no_value).unwrap_err().contains("value"));
+}
+
+#[test]
+fn size_depth_and_count_are_capped() {
+    let mut deep = json!({"type": "column", "id": "leaf"});
+    for i in 0..MAX_DEPTH {
+        deep = json!({"type": "column", "id": format!("c{i}"), "children": [deep]});
+    }
+    assert!(parse(&deep.to_string()).is_ok());
+    let deeper = json!({"type": "column", "id": "top", "children": [deep]});
+    assert!(parse(&deeper.to_string()).unwrap_err().contains("deeper"));
+    let kids = |n: usize| -> Vec<Value> {
+        (0..n).map(|i| json!({"type": "label", "id": format!("l{i}"), "text": "x"})).collect()
+    };
+    assert!(parse(&json!({"type": "column", "id": "r", "children": kids(MAX_NODES - 1)}).to_string()).is_ok());
+    let many = json!({"type": "column", "id": "r", "children": kids(MAX_NODES)}).to_string();
+    assert!(parse(&many).unwrap_err().contains("more than"));
+    let items: Vec<Value> = (0..MAX_NODES).map(|i| json!({"id": i.to_string(), "label": "x"})).collect();
+    let list = json!({"type": "list", "id": "l", "items": items}).to_string();
+    assert!(parse(&list).unwrap_err().contains("more than"), "list items count");
+    let big = format!(r#"{{"type":"label","id":"l","text":"{}"}}"#, "x".repeat(MAX_TREE_BYTES));
+    assert!(parse(&big).unwrap_err().contains("1 MB"));
+    let long = format!(r#"{{"type":"label","id":"l","text":"{}"}}"#, "x".repeat(5000));
+    assert!(parse(&long).unwrap_err().contains("longer"));
+    assert!(parse("not json").unwrap_err().contains("not JSON"));
+}
+
+#[test]
+fn conditions_show_rows_and_change_labels() {
+    let j = r#"{"type":"number","id":"a","label":"t.angle","field":"angle",
+        "visibleWhen":{"field":"kind","not":["image","noise"]},
+        "labelWhen":[{"when":{"field":"kind","is":"ribs"},"label":"t.pitch"}]}"#;
+    let n = parse(j).unwrap();
+    assert!(n.shown(&values(json!({"kind": "knurl"}))));
+    assert!(!n.shown(&values(json!({"kind": "image"}))));
+    assert!(n.shown(&Map::new()), "a missing field is none of the refused ones");
+    assert_eq!(n.label_now(&values(json!({"kind": "ribs"}))), Some("t.pitch"));
+    assert_eq!(n.label_now(&values(json!({"kind": "hex"}))), Some("t.angle"));
+    let hidden = parse(r#"{"type":"label","id":"l","text":"x","visible":false}"#).unwrap();
+    assert!(!hidden.shown(&Map::new()));
+    let only = parse(r#"{"type":"label","id":"l","text":"x","visibleWhen":{"field":"k","is":["a"]}}"#).unwrap();
+    assert!(only.shown(&values(json!({"k": "a"}))));
+    assert!(!only.shown(&values(json!({"k": "b"}))));
+    assert!(parse(r#"{"type":"label","id":"l","text":"x","visibleWhen":{"field":"k","when":1}}"#).is_err());
+}
+
+#[test]
+fn defaults_seed_a_surface_without_overwriting() {
+    let j = r#"{"type":"column","id":"r","children":[
+        {"type":"toggle","id":"t","label":"l","field":"invert","default":true},
+        {"type":"number","id":"n","label":"l","field":"depth","default":0.4}]}"#;
+    let mut v = values(json!({"depth": 2}));
+    parse(j).unwrap().defaults(&mut v);
+    assert_eq!(v, values(json!({"depth": 2, "invert": true})));
+}
+
+#[test]
+fn strings_fall_back_to_english_then_the_key() {
+    let s = Strings::from_maps(
+        BTreeMap::from([("a".into(), "Ein".into())]),
+        BTreeMap::from([("a".into(), "One".into()), ("b".into(), "Two".into())]),
+    );
+    assert_eq!(s.t("a"), "Ein");
+    assert_eq!(s.t("b"), "Two");
+    assert_eq!(s.t("Printer 3"), "Printer 3");
+    let flat = flatten(&json!({"tool": {"name": "Texture", "n": 3}, "x": "y"}));
+    assert_eq!(flat, BTreeMap::from([("tool.name".into(), "Texture".into()), ("x".into(), "y".into())]));
+}
+
+#[test]
+fn a_note_fills_its_places_with_data_once() {
+    let en = BTreeMap::from([("insert.failed".to_owned(), "Could not insert {name}: {why}".to_owned())]);
+    let s = Strings::from_maps(BTreeMap::new(), en);
+    let args = [("name".to_owned(), "M5 {why}".to_owned()), ("why".to_owned(), "no engine".to_owned())];
+    assert_eq!(s.fill("insert.failed", &args), "Could not insert M5 {why}: no engine");
+    assert_eq!(s.fill("insert.failed", &[]), "Could not insert {name}: {why}", "a place without a value stays");
+    assert_eq!(s.fill("Odd { brace", &args), "Odd { brace", "a key with no text shows as written");
+}
+
+#[test]
+fn strings_read_the_package_locales() {
+    let d = std::env::temp_dir().join(format!("fc2-ui-strings-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("locales")).unwrap();
+    std::fs::write(d.join("locales/en.json"), r#"{"a":"One","b":"Two"}"#).unwrap();
+    std::fs::write(d.join("locales/de.json"), r#"{"a":"Ein"}"#).unwrap();
+    let de = Strings::read(&d, "de");
+    assert_eq!((de.t("a"), de.t("b")), ("Ein", "Two"));
+    assert_eq!(Strings::read(&d, "en").t("a"), "One");
+    assert_eq!(Strings::read(&d, "fr").t("a"), "One", "a missing locale falls back");
+}
+
+#[test]
+fn number_rows_step_within_their_limits() {
+    let n = parse(r#"{"type":"number","id":"n","label":"l","field":"d","default":1}"#).unwrap();
+    assert_eq!(number_of(&n, &values(json!({"d": 3}))), 3.0);
+    assert_eq!(number_of(&n, &Map::new()), 1.0);
+    let bare = parse(r#"{"type":"number","id":"n","label":"l","field":"d"}"#).unwrap();
+    assert_eq!(number_of(&bare, &Map::new()), 0.0);
+    assert_eq!(stepped(1.0, 1.0, Some(0.5), None, Some(1.2)), 1.2);
+    assert_eq!(stepped(1.0, -1.0, None, Some(0.5), None), 0.5);
+    assert_eq!(stepped(1.0, 1.0, None, None, None), 2.0);
+    assert_eq!(format_number(2.0), "2");
+    assert_eq!(format_number(0.25), "0.25");
+    assert_eq!(format_number(1.0 / 3.0), "0.333");
+}
+
+#[test]
+fn list_ids_and_choice_values_are_unique_and_counted() {
+    let opts = |vals: &[i64]| -> Vec<Value> { vals.iter().map(|v| json!({"value": v, "label": "x"})).collect() };
+    let choice = |o: Vec<Value>| json!({"type":"choice","id":"c","label":"l","field":"f","options": o}).to_string();
+    assert!(parse(&choice(opts(&[1, 2]))).is_ok());
+    assert!(parse(&choice(opts(&[1, 1]))).unwrap_err().contains("repeats"));
+    let many: Vec<i64> = (0..MAX_NODES as i64).collect();
+    assert!(parse(&choice(opts(&many))).unwrap_err().contains("more than"), "choice options count");
+    let list = |ids: &[&str]| {
+        let items: Vec<Value> = ids.iter().map(|i| json!({"id": i, "label": "x"})).collect();
+        json!({"type": "list", "id": "l", "items": items}).to_string()
+    };
+    assert!(parse(&list(&["a", "b"])).is_ok());
+    assert!(parse(&list(&["a", "a"])).unwrap_err().contains("repeats"));
+}
+
+fn with_cond(c: &str) -> Result<Node, String> {
+    parse(&format!(
+        r#"{{"type":"column","id":"r","children":[{{"type":"toggle","id":"t","field":"t","label":"T","visibleWhen":{c}}}]}}"#
+    ))
+}
+
+#[test]
+fn conditions_take_all_and_any() {
+    let c =
+        r#"{"all":[{"field":"kind","is":["a","b"]},{"any":[{"field":"p","not":["x"]},{"field":"kind","not":["b"]}]}]}"#;
+    let root = with_cond(c).unwrap();
+    let t = &root.children()[0];
+    let v = |kind: &str, p: &str| serde_json::json!({"kind": kind, "p": p}).as_object().cloned().unwrap();
+    assert!(t.shown(&v("a", "x")) && t.shown(&v("b", "y")));
+    assert!(!t.shown(&v("b", "x")) && !t.shown(&v("c", "y")));
+}
+
+#[test]
+fn conditions_are_capped_and_all_or_any_stands_alone() {
+    let nest = |n: usize| (0..n).fold(r#"{"field":"k","is":1}"#.to_string(), |c, _| format!(r#"{{"all":[{c}]}}"#));
+    assert!(with_cond(&nest(super::MAX_COND_DEPTH - 1)).is_ok());
+    assert!(with_cond(&nest(super::MAX_COND_DEPTH)).is_err());
+    let many = |n: usize| format!(r#"{{"any":[{}]}}"#, vec![r#"{"field":"k","is":1}"#; n].join(","));
+    assert!(with_cond(&many(super::MAX_COND_PARTS - 1)).is_ok());
+    assert!(with_cond(&many(super::MAX_COND_PARTS)).is_err());
+    assert!(with_cond(r#"{"all":[{"field":"k","is":1}],"field":"k"}"#).is_err());
+    assert!(with_cond(r#"{"all":[]}"#).is_err());
+}
+
+#[test]
+fn form_keys_are_read() {
+    let root = parse(
+        r#"{"type":"column","id":"r","children":[
+        {"type":"number","id":"d","field":"d","label":"D","positive":true},
+        {"type":"target","id":"f","field":"f","label":"F","empty":"whole"},
+        {"type":"file","id":"i","field":"i","label":"I","filter":["png"],"filterName":"Images"}]}"#,
+    )
+    .unwrap();
+    let c = root.children();
+    assert!(matches!(c[0].kind, Kind::Number { positive: true, .. }));
+    assert!(matches!(&c[1].kind, Kind::Target { empty: Some(e), .. } if e == "whole"));
+    assert!(matches!(&c[2].kind, Kind::File { filter_name: Some(n), .. } if n == "Images"));
+    assert!(parse(r#"{"type":"toggle","id":"t","field":"t","label":"T","positive":true}"#).is_err());
+}
+
+#[test]
+fn a_choice_caption_shows_unless_hidden_and_its_label_is_still_needed() {
+    let choice = |extra: &str| {
+        format!(r#"{{"type":"choice","id":"c","field":"c","label":"L","options":[{{"value":1,"label":"A"}}]{extra}}}"#)
+    };
+    assert!(matches!(parse(&choice("")).unwrap().kind, Kind::Choice { caption: true, .. }));
+    assert!(matches!(parse(&choice(r#","caption":false"#)).unwrap().kind, Kind::Choice { caption: false, .. }));
+    assert!(parse(&choice(r#","caption":"no""#)).is_err());
+    let unlabelled = r#"{"type":"choice","id":"c","field":"c","caption":false,"options":[{"value":1,"label":"A"}]}"#;
+    assert!(parse(unlabelled).is_err(), "a hidden caption still names the control");
+    assert!(parse(r#"{"type":"toggle","id":"t","field":"t","label":"T","caption":false}"#).is_err());
+}
+
+#[test]
+fn a_choice_reads_as_chips_and_a_summary_holds_label_value_rows() {
+    let tree = json!({"type": "column", "id": "root", "children": [
+        {"type": "choice", "id": "c", "label": "t.c", "field": "size", "style": "chips", "options": [{"value": "M3", "label": "M3"}]},
+        {"type": "summary", "id": "s", "rows": [{"label": "t.pitch", "value": "0.8 mm"}]},
+        {"type": "button", "id": "b", "label": "t.b", "style": "primary"}
+    ]});
+    let root = parse(&tree.to_string()).unwrap();
+    let Kind::Choice { style: ChoiceStyle::Chips, .. } = root.children()[0].kind else { panic!() };
+    let Kind::Summary { rows } = &root.children()[1].kind else { panic!() };
+    assert_eq!(rows, &vec![SummaryRow { label: "t.pitch".into(), value: "0.8 mm".into() }]);
+    let Kind::Button { style: ButtonStyle::Primary, drag: false, .. } = root.children()[2].kind else { panic!() };
+}
+
+#[test]
+fn a_summary_row_needs_label_and_value_and_nothing_else() {
+    for (rows, says) in [
+        (json!([{"label": "a"}]), "needs `value`"),
+        (json!([{"value": "a"}]), "needs `label`"),
+        (json!([{"label": "a", "value": "b", "tone": "warn"}]), "unknown key `tone`"),
+        (json!({"label": "a"}), "rows is not a list"),
+        (json!([{"label": "a", "value": 5}]), "is not a string"),
+    ] {
+        let tree = json!({"type": "summary", "id": "s", "rows": rows});
+        let e = parse(&tree.to_string()).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+    let many: Vec<Value> = (0..MAX_NODES).map(|i| json!({"label": "a", "value": i.to_string()})).collect();
+    let e = parse(&json!({"type": "summary", "id": "s", "rows": many}).to_string()).unwrap_err();
+    assert!(e.contains("more than"), "rows count as nodes: {e}");
+}
+
+#[test]
+fn a_choice_value_the_logic_holds_wins_over_the_hosts_copy_and_a_default_does_not() {
+    let raw = |extra: &str| {
+        format!(
+            r#"{{"type":"column","id":"root","children":[{{"type":"choice","id":"size","label":"k","field":"size",
+            "style":"chips","options":[{{"value":"M3","label":"M3"}},{{"value":"M5","label":"M5"}}]{extra}}}]}}"#
+        )
+    };
+    let mut held = values(json!({"size": "M3"}));
+    let t = parse(&raw(r#","value":"M5""#)).unwrap();
+    t.defaults(&mut held);
+    t.held(&mut held);
+    assert_eq!(held["size"], "M5");
+    let mut kept = values(json!({"size": "M3"}));
+    let t = parse(&raw(r#","default":"M5""#)).unwrap();
+    t.defaults(&mut kept);
+    t.held(&mut kept);
+    assert_eq!(kept["size"], "M3");
+    let label = r#"{"type":"label","id":"n","text":"x","value":"M5"}"#;
+    assert!(parse(label).is_err(), "only a choice holds a value");
+}
+
+#[test]
+fn a_button_or_list_drags_only_when_it_says_so_and_its_ghost_text_is_capped() {
+    let tree = json!({"type": "column", "id": "root", "children": [
+        {"type": "button", "id": "go", "label": "k.go", "drag": true, "dragLabel": "ISO 4762 M5x16"},
+        {"type": "button", "id": "plain", "label": "k.go"},
+        {"type": "list", "id": "rows", "label": "k.rows", "drag": true, "items": [{"id": "a", "label": "k.a"}]}
+    ]});
+    let root = parse(&tree.to_string()).unwrap();
+    let Kind::Button { drag: true, drag_label: Some(l), .. } = &root.children()[0].kind else { panic!() };
+    assert_eq!(l, "ISO 4762 M5x16");
+    let Kind::Button { drag: false, drag_label: None, .. } = &root.children()[1].kind else { panic!() };
+    let Kind::List { drag: true, .. } = &root.children()[2].kind else { panic!() };
+    for (node, says) in [
+        (json!({"type": "button", "id": "b", "label": "k", "drag": "yes"}), "drag"),
+        (json!({"type": "button", "id": "b", "label": "k", "dragLabel": "x".repeat(MAX_DRAG_LABEL + 1)}), "dragLabel"),
+        (json!({"type": "button", "id": "b", "label": "k", "dragLabel": 3}), "dragLabel"),
+        (json!({"type": "choice", "id": "c", "label": "k", "field": "f", "options": [], "drag": true}), "drag"),
+    ] {
+        let e = parse(&node.to_string()).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+#[test]
+fn a_drop_tells_where_it_landed_and_which_item() {
+    use crate::viewport::placing::Placement;
+    let at = Placement { origin: glam::Vec3::new(1.0, 2.0, 3.0), z: glam::Vec3::Z };
+    assert_eq!(dropped(Some(at), None), json!({"placement": {"origin": [1.0, 2.0, 3.0], "zAxis": [0.0, 0.0, 1.0]}}));
+    assert_eq!(dropped(None, Some("a")), json!({"placement": null, "item": "a"}));
+}
+
+#[test]
+fn a_repeat_holds_plain_number_rows_that_alone_may_carry_label_args() {
+    let row = r#"{"type":"number","id":"x","field":"x","label":"l","labelArgs":{"axis":"X"}}"#;
+    let tree =
+        parse(&format!(r#"{{"type":"repeat","id":"r","field":"nodes","key":"id","children":[{row}]}}"#)).unwrap();
+    let Kind::Repeat { field, key, children } = &tree.kind else { panic!("not a repeat") };
+    assert_eq!((field.as_str(), key.as_str()), ("nodes", "id"));
+    assert_eq!(children[0].label_args, [("axis".to_owned(), "X".to_owned())]);
+    assert!(tree.children().is_empty());
+    let column = parse(r#"{"type":"column","id":"c","children":[{"type":"repeat","id":"r","field":"n","key":"id"}]}"#);
+    let column = column.unwrap();
+    let mut found = Vec::new();
+    column.repeats(&mut found);
+    assert_eq!(found.len(), 1);
+    let bad = |children: &str, field: &str| {
+        parse(&format!(r#"{{"type":"repeat","id":"r","field":"{field}","key":"id","children":[{children}]}}"#))
+    };
+    assert!(bad(r#"{"type":"toggle","id":"t","field":"t","label":"l"}"#, "nodes").is_err());
+    assert!(bad(r#"{"type":"number","id":"t","field":"a.b","label":"l"}"#, "nodes").is_err());
+    assert!(bad("", "no.des").is_err());
+    assert!(bad(r#"{"type":"repeat","id":"q","field":"f","key":"id"}"#, "nodes").unwrap_err().contains("another"));
+    assert!(bad(r#"{"type":"number","id":"t","field":"t","label":"l","labelArgs":{"a":1}}"#, "nodes").is_err());
+    assert!(parse(r#"{"type":"number","id":"x","field":"x","label":"l","labelArgs":{"axis":"X"}}"#)
+        .unwrap_err()
+        .contains("unknown key"));
+}

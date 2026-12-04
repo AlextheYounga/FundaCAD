@@ -167,6 +167,11 @@ impl Assembly {
         }
     }
 
+    /// Bodies the stream's manifest announced, or those taken so far when no head came.
+    pub fn manifest_len(&self) -> usize {
+        self.manifest_len.unwrap_or(self.bodies.len())
+    }
+
     /// A text reply's result, inline arrays and all, which the worker sends when nothing was meshed.
     pub fn take_text(&mut self, mut result: Map<String, Value>, cache: &BodyCache) -> Result<(), ReplyError> {
         let bodies = match result.shift_remove("bodies") {
@@ -383,5 +388,26 @@ mod tests {
         let res = MeshResult { fields: Map::new(), bodies: vec![WireBody::stub("b1", "Body b1", "stale")] };
         let frame = encode_binary_reply(&json!("r3"), &res, &Limits::default()).unwrap();
         assert!(matches!(Assembly::default().take_binary(&frame, &cache), Err(ReplyError::StaleStub(_))));
+    }
+}
+
+impl fundacad_core::face_prints::FaceMesh for Body {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn etag(&self) -> Option<&str> {
+        Some(&self.etag).filter(|e| !e.is_empty()).map(String::as_str)
+    }
+    fn positions(&self) -> &[f32] {
+        &self.positions
+    }
+    fn indices(&self) -> &[u32] {
+        &self.indices
+    }
+    fn face_ids(&self) -> &[u32] {
+        &self.face_ids
+    }
+    fn face_count(&self) -> Option<u64> {
+        self.fields.get("faceCount").and_then(Value::as_u64)
     }
 }

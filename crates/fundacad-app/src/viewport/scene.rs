@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::Vec3;
 
@@ -32,8 +33,15 @@ pub struct SceneBody {
     extent: Option<(Vec3, Vec3)>,
     /// The padded box around every vertex, the cheap cull before the tree.
     pub(super) reach: Option<(Vec3, Vec3)>,
-    /// Built on the first pick that reaches the body, so an import does not wait for trees it may never use.
-    tree: OnceLock<super::bvh::Bvh>,
+    /// Built off the UI thread by `Scene::warm_trees`, a pick before then tests every triangle.
+    tree: Arc<OnceLock<super::bvh::Bvh>>,
+    tree_queued: Arc<AtomicBool>,
+    /// Built here rather than at upload so a streamed import pays for them on its build threads, not the UI thread.
+    pub(super) segments: Vec<super::wire::Segment>,
+    pub(super) lines: super::edges::Lines,
+    pub(super) lines_reach: Option<(Vec3, Vec3)>,
+    pub(super) line_groups: Arc<Vec<super::edges::Group>>,
+    pub(super) closed: bool,
 }
 
 impl SceneBody {
@@ -68,16 +76,44 @@ impl SceneBody {
             let pad = (hi - lo).max_element().max(lo.abs().max(hi.abs()).max_element()) * 1e-5 + 1e-12;
             (lo - Vec3::splat(pad), hi + Vec3::splat(pad))
         });
-        Self { source, vertices, indices, extent, reach, tree: OnceLock::new() }
+        let segments = super::wire::segments(b);
+        let closed = closed(b);
+        let lines = Arc::new(super::edges::polylines(b));
+        let lines_reach = super::edges::span_of(&lines);
+        let line_groups = Arc::new(super::edges::groups(&lines));
+        Self {
+            source,
+            vertices,
+            indices,
+            extent,
+            reach,
+            tree: Arc::default(),
+            tree_queued: Arc::default(),
+            segments,
+            lines,
+            lines_reach,
+            line_groups,
+            closed,
+        }
     }
 
+    /// Waits for a build in flight rather than starting a second one.
+    #[cfg(test)]
     pub(super) fn tree(&self) -> &super::bvh::Bvh {
-        self.tree.get_or_init(|| super::bvh::Bvh::build(&self.vertices, &self.indices))
+        self.tree.get_or_init(|| super::bvh::Bvh::build_body(&self.source))
+    }
+
+    pub(super) fn ready_tree(&self) -> Option<&super::bvh::Bvh> {
+        self.tree.get()
     }
 
     #[cfg(test)]
     pub(super) fn tree_built(&self) -> bool {
         self.tree.get().is_some()
+    }
+
+    pub(super) fn extent(&self) -> Option<(Vec3, Vec3)> {
+        self.extent
     }
 
     pub fn owner(&self, face: u32) -> Option<&str> {
@@ -86,7 +122,7 @@ impl SceneBody {
 }
 
 /// Below this many triangles one thread is quicker than starting more.
-const PARALLEL_FROM: usize = 200_000;
+pub(super) const PARALLEL_FROM: usize = 200_000;
 
 /// How many threads build `bodies` new bodies of `triangles` in all, on a machine with `cores`.
 pub fn build_threads(bodies: usize, triangles: usize, cores: usize) -> usize {
@@ -121,11 +157,14 @@ pub struct Scene {
     /// Bumped on every change, so the renderer knows to sync.
     pub revision: u64,
     ids: HashMap<String, usize>,
+    /// Bodies built ahead for the next `set`, replacements for shown ones that must not show before it.
+    spare: Vec<SceneBody>,
 }
 
 impl Scene {
     pub fn set(&mut self, bodies: &[Arc<Body>]) {
         let mut old: Vec<Option<SceneBody>> = std::mem::take(&mut self.bodies).into_iter().map(Some).collect();
+        old.extend(std::mem::take(&mut self.spare).into_iter().map(Some));
         let mut slots: Vec<Option<SceneBody>> = bodies
             .iter()
             .map(|b| old.iter_mut().find(|o| o.as_ref().is_some_and(|o| Arc::ptr_eq(&o.source, b)))?.take())
@@ -141,6 +180,48 @@ impl Scene {
             self.ids.entry(b.source.id.clone()).or_insert(i);
         }
         self.revision += 1;
+    }
+
+    /// Adds bodies built off the UI thread after every body already shown, so no shown index moves.
+    pub fn append(&mut self, built: Vec<SceneBody>) {
+        if built.is_empty() {
+            return;
+        }
+        for b in built {
+            self.ids.entry(b.source.id.clone()).or_insert(self.bodies.len());
+            self.bodies.push(b);
+        }
+        self.revision += 1;
+    }
+
+    /// Bodies whose id is already shown wait for the next `set`, the rest join at once.
+    pub fn append_or_stash(&mut self, built: Vec<SceneBody>) {
+        let (stash, join): (Vec<_>, Vec<_>) = built.into_iter().partition(|b| self.ids.contains_key(&b.source.id));
+        self.spare.extend(stash);
+        self.append(join);
+    }
+
+    /// Builds the picking tree of every body without one on background threads. A body dropped before its turn is
+    /// skipped.
+    pub fn warm_trees(&self) {
+        let jobs: Vec<_> = self
+            .bodies
+            .iter()
+            .chain(&self.spare)
+            .filter(|b| b.tree.get().is_none() && !b.tree_queued.swap(true, Ordering::Relaxed))
+            .map(|b| TreeJob { body: b.source.clone(), tree: b.tree.clone(), queued: b.tree_queued.clone() })
+            .collect();
+        if !jobs.is_empty() {
+            TREES.add(jobs);
+        }
+    }
+
+    pub fn unstash(&mut self) {
+        self.spare.clear();
+    }
+
+    pub fn holds(&self, body: &Arc<Body>) -> bool {
+        self.bodies.iter().chain(&self.spare).any(|b| Arc::ptr_eq(&b.source, body))
     }
 
     pub fn body_index(&self, id: &str) -> Option<usize> {
@@ -282,5 +363,59 @@ pub(crate) mod tests {
         scene.set(&[a]);
         assert_eq!(scene.bodies[0].vertices.as_ptr(), first);
         assert_eq!(scene.revision, 2);
+    }
+}
+
+struct TreeJob {
+    body: Arc<Body>,
+    tree: Arc<OnceLock<super::bvh::Bvh>>,
+    queued: Arc<AtomicBool>,
+}
+
+/// One pool for every scene, so a streamed import that warms per chunk never runs more builders than cores.
+struct TreePool {
+    state: Mutex<(std::collections::VecDeque<TreeJob>, usize)>,
+}
+
+static TREES: TreePool = TreePool { state: Mutex::new((std::collections::VecDeque::new(), 0)) };
+
+impl TreePool {
+    fn add(&'static self, jobs: Vec<TreeJob>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0.extend(jobs);
+        let triangles = state.0.iter().map(|j| j.body.indices.len() / 3).sum();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let want = build_threads(state.0.len(), triangles, cores);
+        while state.1 < want {
+            state.1 += 1;
+            if let Err(e) = std::thread::Builder::new().name("pick tree".into()).spawn(move || self.work()) {
+                log::warn!("pick tree thread: {e}");
+                state.1 -= 1;
+                if state.1 == 0 {
+                    for job in state.0.drain(..) {
+                        job.queued.store(false, Ordering::Relaxed);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.0.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        state.1 -= 1;
+                        return;
+                    }
+                }
+            };
+            if Arc::strong_count(&job.tree) > 1 {
+                job.tree.get_or_init(|| super::bvh::Bvh::build_body(&job.body));
+            }
+        }
     }
 }

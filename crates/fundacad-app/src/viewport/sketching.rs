@@ -159,7 +159,7 @@ impl Viewport {
             self.pre_sketch = Some((heading.yaw, heading.pitch));
             self.sketch_navigated = false;
         }
-        self.look_at_plane(&editor.plane, cx.reduce_motion());
+        self.look_at_plane(&editor.plane, super::power::snap(cx));
         self.sketch = Some(editor);
         self.light = None;
         self.flat_pending = true;
@@ -1042,7 +1042,7 @@ impl Viewport {
 
     pub fn sketch_look_at(&mut self, cx: &mut Context<Self>) {
         let Some(plane) = self.sketch.as_ref().map(|e| e.plane) else { return };
-        self.look_at_plane(&plane, cx.reduce_motion());
+        self.look_at_plane(&plane, super::power::snap(cx));
         cx.notify();
     }
 
@@ -1641,6 +1641,9 @@ pub fn install(viewport: &Entity<Viewport>, cx: &mut App) {
     let v = viewport.clone();
     commands::register(cx, "delete", Label::Key("menu.edit.delete"), Group::Edit, move |_, cx| {
         v.update(cx, |v, cx| {
+            if v.sketch.is_none() && v.hook_delete(cx) {
+                return;
+            }
             if v.sketch.is_some() || !v.delete_selected_light(cx) {
                 v.sketch_do(cx, Editor::delete_selected)
             }

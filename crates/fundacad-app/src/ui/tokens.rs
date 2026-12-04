@@ -222,3 +222,8 @@ pub fn glass_solid(t: &Theme) -> Rgb {
 #[cfg(test)]
 #[path = "tokens_tests.rs"]
 pub(crate) mod tests;
+
+/// A plugin's side panel, where the Fasteners library floats.
+pub const PLUGIN_PANEL_W: f32 = 400.;
+/// The caption column of a label and value readout, a fastener's spec.
+pub const READOUT_LABEL_W: f32 = 96.;

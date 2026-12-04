@@ -33,8 +33,14 @@ pub trait ViewHook {
     fn key(&self, _ks: &Keystroke, _v: &mut Viewport, _window: &mut Window, _cx: &mut Context<Viewport>) -> bool {
         false
     }
+    /// OK or Cancel is about to end the running tool: a held edit goes in first.
+    fn finishing(&self, _v: &mut Viewport, _cx: &mut Context<Viewport>) {}
     /// Esc, true when the hook had something of its own to cancel.
     fn escape(&self, _v: &mut Viewport, _cx: &mut Context<Viewport>) -> bool {
+        false
+    }
+    /// Delete or Backspace, true when the hook removed something of its own.
+    fn delete(&self, _v: &mut Viewport, _cx: &mut Context<Viewport>) -> bool {
         false
     }
 }
@@ -65,9 +71,21 @@ impl Viewport {
         hooks.iter().any(|h| h.key(ks, self, window, cx))
     }
 
+    pub(super) fn hook_finishing(&mut self, cx: &mut Context<Self>) {
+        let hooks = self.hooks.clone();
+        for h in &hooks {
+            h.finishing(self, cx);
+        }
+    }
+
     pub(super) fn hook_escape(&mut self, cx: &mut Context<Self>) -> bool {
         let hooks = self.hooks.clone();
         hooks.iter().any(|h| h.escape(self, cx))
+    }
+
+    pub(crate) fn hook_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        let hooks = self.hooks.clone();
+        hooks.iter().any(|h| h.delete(self, cx))
     }
 
     pub(super) fn paint_hooks(&self, window: &mut Window) {
@@ -84,35 +102,35 @@ impl Viewport {
         self.ray_at(at)
     }
 
-    /// The nearest point of a shown body under `at`.
-    pub fn surface_point(&self, at: Point<Pixels>) -> Option<Vec3> {
+    /// The shown body under `at`: the point, its normal and the body's id.
+    pub fn surface_hit(&self, at: Point<Pixels>) -> Option<(Vec3, Vec3, String)> {
         let (origin, dir) = self.ray_at(at);
-        self.pick_ray(origin, dir).map(|h| h.point)
+        let h = self.pick_ray(origin, dir)?;
+        Some((h.point, h.normal, self.scene.bodies.get(h.body)?.source.id.clone()))
     }
 
     pub fn window_point(&self, p: Vec3) -> Option<Point<Pixels>> {
         self.to_screen(p)
     }
 
-    pub fn view_origin(&self) -> Point<Pixels> {
-        self.bounds.origin
+    /// The view's left edge in window pixels, where a value popup may flip to.
+    pub fn view_left(&self) -> f32 {
+        self.bounds.origin.x.as_f32()
     }
 
-    /// World length of one pixel at the depth of `p`, in either projection.
-    pub fn world_per_px_at(&self, p: Vec3) -> f32 {
-        let right = self.camera.view().row(0).truncate();
-        let s = self.screen();
-        match (s(p), s(p + right)) {
-            (Some(a), Some(b)) if a.distance(b) > 1e-6 => 1. / a.distance(b),
-            _ => self.camera.per_pixel(self.bounds.size.height.as_f32()),
+    /// What a plugin projects with: clip from world, the view's size in pixels, the eye and the orbit target.
+    pub fn view_camera(&self) -> crate::plugins::view_hook::ViewCamera {
+        let b = self.bounds;
+        let (w, h) = (b.size.width.as_f32().max(1.0), b.size.height.as_f32().max(1.0));
+        crate::plugins::view_hook::ViewCamera {
+            clip: (self.camera.projection(w / h) * self.camera.view()).to_cols_array(),
+            size: [w, h],
+            eye: self.camera.eye(),
+            target: self.camera.target,
         }
     }
 
-    pub fn look_dir(&self) -> Vec3 {
-        (self.camera.target - self.camera.eye()).normalize_or_zero()
-    }
-
-    pub fn orbit_target(&self) -> Vec3 {
-        self.camera.target
+    pub fn view_origin(&self) -> Point<Pixels> {
+        self.bounds.origin
     }
 }

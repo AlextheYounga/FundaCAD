@@ -277,3 +277,124 @@ fn sweep_clears_leftovers_and_restores_an_update_cut_short() {
     left.sort();
     assert_eq!(left, ["Acme.Gone", "Acme.Knurl"]);
 }
+
+#[test]
+fn a_logic_component_that_does_not_load_is_refused_before_consent() {
+    let m = json!({"format": 1, "hostApi": "1.0", "id": "Acme.Panel", "name": "Panel", "version": "1.0.0",
+                   "summary": "A panel", "grants": [], "logic": "logic.wasm"})
+    .to_string();
+    let entries = |wasm: &[u8]| -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            ("manifest.json".to_string(), m.as_bytes().to_vec()),
+            ("logic.wasm".to_string(), wasm.to_vec()),
+        ])
+    };
+    assert!(check_manifest(&entries(WASM)).unwrap_err().contains("does not load"));
+    assert_eq!(
+        check_manifest(&entries(crate::plugins::logic::tests::probe())).unwrap().logic.as_deref(),
+        Some("logic.wasm")
+    );
+}
+
+#[test]
+fn the_record_keeps_file_digests_and_a_changed_logic_is_refused() {
+    let dir = temp("digests");
+    let root = dir.join("plugins");
+    std::fs::create_dir_all(&root).unwrap();
+    let m = json!({"format": 1, "hostApi": "1.0", "id": "Acme.Panel", "name": "Panel", "version": "1.0.0",
+                   "summary": "A panel", "grants": [], "logic": "logic.wasm"})
+    .to_string();
+    let probe = crate::plugins::logic::tests::probe();
+    let file = write(&dir, "p.fplugin", &zip_of(&[("manifest.json", m.as_bytes()), ("logic.wasm", probe)]));
+    let c = inspect(&file, &root, &[]).unwrap();
+    let to = install(&c).unwrap();
+    assert!(files_unchanged(&to, &c.manifest).is_ok());
+    std::fs::write(to.join("logic.wasm"), [probe, b"x"].concat()).unwrap();
+    assert!(files_unchanged(&to, &c.manifest).unwrap_err().contains("changed"));
+    std::fs::write(to.join("installed.json"), "{}").unwrap();
+    assert!(files_unchanged(&to, &c.manifest).is_err(), "a record without digests");
+    assert!(logic_path_ok("bin/logic.wasm"));
+    for bad in ["../logic.wasm", "/logic.wasm", "logic.txt", "nul.wasm"] {
+        assert!(!logic_path_ok(bad), "{bad}");
+    }
+}
+
+/// Builds plugins/FundaCAD.Texture/logic-rs for wasm32-wasip2 once per test run.
+fn texture_logic() -> &'static [u8] {
+    static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    WASM.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/FundaCAD.Texture/logic-rs");
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("target"))
+            .join("texture-logic");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .args(["build", "--locked", "--release", "--target", "wasm32-wasip2", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "the texture logic builds (needs rustup target add wasm32-wasip2)");
+        std::fs::read(target.join("wasm32-wasip2").join("release").join("texture_logic.wasm")).unwrap()
+    })
+}
+
+/// plugins/FundaCAD.Texture packed as an .fplugin, its built logic.wasm in and a stand in for geometry.wasm.
+fn texture_package(dir: &Path) -> PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/FundaCAD.Texture");
+    let read = |p: &str| std::fs::read(src.join(p)).unwrap();
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.json".into(), read("manifest.json")),
+        ("logic.wasm".into(), texture_logic().to_vec()),
+        ("geometry.wasm".into(), WASM.to_vec()),
+        ("ui/texture.json".into(), read("ui/texture.json")),
+    ];
+    for l in ["en", "de", "es", "fr", "ja", "zh-CN"] {
+        files.push((format!("locales/{l}.json"), read(&format!("locales/{l}.json"))));
+    }
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    write(dir, "FundaCAD.Texture-2.1.0.fplugin", &zip_of(&refs))
+}
+
+#[test]
+fn texture_installs_as_a_package_and_its_command_starts_the_texture_tool() {
+    use super::super::logic::{Event, Logic, Setup};
+    let dir = temp("texture");
+    let root = dir.join("plugins");
+    std::fs::create_dir_all(&root).unwrap();
+    let c = inspect(&texture_package(&dir), &root, &[]).unwrap();
+    assert_eq!(c.manifest.logic.as_deref(), Some("logic.wasm"));
+    let to = install(&c).unwrap();
+    let found = super::super::discover(&[super::super::Root { dir: root.clone(), records: true }], &[]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].runs() && !found[0].native);
+    files_unchanged(&to, &found[0].manifest).unwrap();
+
+    assert_eq!(found[0].manifest.feature_types, ["texture"]);
+    let (tree, meta) =
+        super::super::forms::parse(&std::fs::read_to_string(to.join("ui/texture.json")).unwrap()).unwrap();
+    let strings = super::super::ui_tree::Strings::read(&to, "en");
+    let form = super::super::forms::build("texture", tree, meta, strings).unwrap();
+    assert_eq!(form.ty, "texture");
+    assert!(form.nums.iter().any(|n| n.0 == "depth"));
+
+    let setup = Setup {
+        id: found[0].manifest.id.clone(),
+        grants: found[0].manifest.grants.iter().cloned().collect(),
+        assets: None,
+        settings: None,
+        broker: Box::new(super::super::logic::NoDocument),
+        generators: Default::default(),
+    };
+    let mut logic = Logic::load(&std::fs::read(to.join("logic.wasm")).unwrap(), setup).unwrap();
+    logic.activate("en").unwrap();
+    assert_eq!(logic.take_outbox().commands, [("texture".to_owned(), "tool.texture".to_owned())]);
+    let id = super::super::command_id(&found[0].manifest.id, "texture");
+    assert!(super::super::RAIL_TOOLS.contains(&id.as_str()), "its command stands in for the rail tool");
+    logic.on_event(&Event::Command("texture".into())).unwrap();
+    assert_eq!(logic.take_outbox().tools, ["texture"]);
+    logic.on_event(&Event::Command("other".into())).unwrap();
+    assert!(logic.take_outbox().tools.is_empty(), "another command starts nothing");
+    uninstall(&to).unwrap();
+}

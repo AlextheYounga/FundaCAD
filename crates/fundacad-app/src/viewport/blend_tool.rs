@@ -44,7 +44,11 @@ pub struct Ghosts {
 
 impl Ghosts {
     pub(super) fn line(&self, entry: &Value) -> Option<&[Vec3]> {
-        self.lines.iter().find(|(e, ..)| e == entry).map(|(_, l, _)| l.as_slice())
+        self.line_vec(entry).map(Vec::as_slice)
+    }
+
+    pub(super) fn line_vec(&self, entry: &Value) -> Option<&Vec<Vec3>> {
+        self.lines.iter().find(|(e, ..)| e == entry).map(|(_, l, _)| l)
     }
 
     /// Each of `entries`' lines where the scene shown has rounded it away, the only members a model edge can be the
@@ -57,7 +61,7 @@ impl Ghosts {
     }
 
     /// Keeps a line for each of `entries`, the one `scene` has where it still holds the edge, else the one kept.
-    fn rescan(&mut self, entries: &[Value], scene: &Scene, lines: &[Vec<Vec<Vec3>>]) {
+    fn rescan(&mut self, entries: &[Value], scene: &Scene, lines: &[super::edges::Lines]) {
         let kept = std::mem::take(&mut self.lines);
         self.lines = entries
             .iter()
@@ -77,7 +81,7 @@ fn entry_point(e: &Value) -> Option<(&str, Vec3)> {
     Some((e.get("body")?.as_str()?, Vec3::from_slice(at.get(..3)?)))
 }
 
-fn exact_line(scene: &Scene, lines: &[Vec<Vec<Vec3>>], e: &Value) -> Option<Vec<Vec3>> {
+pub(super) fn exact_line(scene: &Scene, lines: &[super::edges::Lines], e: &Value) -> Option<Vec<Vec3>> {
     let (_, at) = entry_point(e)?;
     let Pick::Edge { body, edge, .. } = resolve(scene, lines, e)? else { return None };
     let line = lines.get(scene.body_index(&body)?)?.get(edge as usize)?;

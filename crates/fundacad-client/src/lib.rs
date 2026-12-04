@@ -31,6 +31,9 @@ const RESTART_FLOOR: Duration = Duration::from_millis(500);
 const RESTART_CEILING: Duration = Duration::from_secs(10);
 /// A worker that stayed up this long crashed for a new reason, not in a loop.
 const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+/// What stopping a stale rebuild and sending the newest costs over letting it finish: the cancel's round trip and
+/// the document sent whole.
+const SUPERSEDE_COST: Duration = Duration::from_millis(4);
 
 pub type Doc = Map<String, Value>;
 
@@ -57,6 +60,21 @@ pub enum Event {
         stderr_tail: Vec<String>,
     },
     WorkerStartFailed(String),
+    /// Bodies of a streamed rebuild as they arrive, in manifest order; the closing [`Event::Mesh`] still carries them all.
+    Partial {
+        revision: u64,
+        bodies: Vec<Arc<Body>>,
+        total: usize,
+    },
+    /// A rebuild [`Client::cancel_build`] stopped: its partial bodies are void and no mesh follows for it.
+    Stopped {
+        revision: u64,
+    },
+    /// An `importing` frame of a one-shot request; `pct` is -1 while the stage has no measure.
+    Stage {
+        label: String,
+        pct: i64,
+    },
 }
 
 pub struct Options {
@@ -98,6 +116,8 @@ enum Cmd {
     Rebuild,
     Request { op: String, fields: Map<String, Value>, with_doc: bool, reply: Sender<Answer> },
     CancelRequests,
+    CancelBuild,
+    Hurry,
     KillWorker,
     Shutdown,
 }
@@ -108,8 +128,11 @@ pub(crate) enum Input {
 }
 
 /// One rebuild runs at a time. Edits made while it runs fold into the next one, so a drag rebuilds the latest value
-/// as soon as the worker is free and never queues up stale ones. A worker that dies is restarted and the rebuild it
-/// was on is sent again, once.
+/// as soon as the worker is free and never queues up stale ones. A rebuild whose edit came to an idle worker and that
+/// a newer edit overtakes while most of its expected time is still ahead is cancelled and the newest sent in its
+/// place. A rebuild carrying edits that waited runs on, so a steady drag keeps its mesh rate; [`Client::hurry`] lifts
+/// that for the edit that ends a drag. A worker that dies is restarted and the rebuild it was on is sent again,
+/// once.
 ///
 /// Revisions: [`Client::load`] and every [`Client::edit`] that changes the document take the next one and return it.
 /// Nothing else moves it, so a resend after a resync or a restart, and [`Client::rebuild`], carry the revision the
@@ -164,6 +187,11 @@ impl Client {
             cache: BodyCache::default(),
             next_id: 0,
             requests: HashMap::new(),
+            build_time: None,
+            superseding: false,
+            hurry: false,
+            lone: false,
+            opening: false,
         };
         let driver = std::thread::Builder::new().name("engine-link".into()).spawn(move || d.run(rx));
         let driver = match driver {
@@ -252,6 +280,17 @@ impl Client {
         self.send(Cmd::CancelRequests);
     }
 
+    /// Stops the rebuild in flight without resending it; an edit made since builds next.
+    pub fn cancel_build(&self) {
+        self.send(Cmd::CancelBuild);
+    }
+
+    /// The edit just made, or the next one, ends a drag: a stale rebuild in flight is cancelled for it even when it
+    /// carries edits that waited.
+    pub fn hurry(&self) {
+        self.send(Cmd::Hurry);
+    }
+
     /// Kills the worker as a crash would, for tests and the harness.
     pub fn kill_worker(&self) {
         self.send(Cmd::KillWorker);
@@ -282,6 +321,16 @@ struct Flight {
     edit_at: Instant,
     sent_at: Instant,
     full: bool,
+    stopped: bool,
+    /// Cancelled for a newer edit, which is sent once the cancel is answered.
+    superseded: bool,
+    /// Sent in place of a superseded rebuild, so it runs to the end.
+    replaces: bool,
+    /// Its first edit came while the worker was idle, so it carries no edits that waited.
+    lone: bool,
+    /// The reply began, past the point a cancel saves anything.
+    answering: bool,
+    streamed: usize,
     assembly: Assembly,
     bytes: usize,
     frames: usize,
@@ -317,6 +366,16 @@ struct Driver {
     cache: BodyCache,
     next_id: u64,
     requests: HashMap<String, Sender<Answer>>,
+    /// How long a rebuild has taken lately, from send to the last frame.
+    build_time: Option<Duration>,
+    /// The last rebuild sent was cancelled for a newer edit.
+    superseding: bool,
+    /// [`Client::hurry`] asked since the last rebuild was sent.
+    hurry: bool,
+    /// The first change not yet sent came while no rebuild ran.
+    lone: bool,
+    /// No rebuild finished since a load, so the next one opens the document.
+    opening: bool,
 }
 
 impl Driver {
@@ -382,6 +441,9 @@ impl Driver {
 
     fn wanted(&mut self) {
         self.dirty = true;
+        if self.edit_at.is_none() {
+            self.lone = self.flight.is_none();
+        }
         self.edit_at.get_or_insert_with(Instant::now);
     }
 
@@ -393,6 +455,9 @@ impl Driver {
                 self.loads += 1;
                 self.held = None;
                 self.revision += 1;
+                self.opening = true;
+                self.superseding = false;
+                self.build_time = None;
                 self.wanted();
                 let _ = reply.send(self.revision);
             }
@@ -406,6 +471,8 @@ impl Driver {
             }
             Cmd::Request { op, fields, with_doc, reply } => self.request(op, fields, with_doc, reply),
             Cmd::CancelRequests => self.cancel_requests(),
+            Cmd::CancelBuild => self.cancel_build(),
+            Cmd::Hurry => self.hurry = self.flight.is_some(),
             Cmd::KillWorker => {
                 if let Some(w) = self.worker.as_mut() {
                     w.kill();
@@ -479,7 +546,15 @@ impl Driver {
         }
     }
 
-    /// A one-shot request's reply. Progress frames are skipped, the app shows its own busy state.
+    fn cancel_build(&mut self) {
+        let (Some(worker), Some(f)) = (self.worker.as_mut(), self.flight.as_mut()) else { return };
+        f.stopped = true;
+        self.next_id += 1;
+        let text = json!({"op": "cancel", "id": format!("cx{}", self.next_id), "target": f.id}).to_string();
+        let _ = worker.send(text);
+    }
+
+    /// A one-shot request's reply. Only `importing` progress is passed on, as [`Event::Stage`].
     fn answer(&mut self, id: &str, m: Message) {
         let Message::Text(t) = m else { return };
         let v: Value = match serde_json::from_str(&t) {
@@ -491,7 +566,12 @@ impl Driver {
                 return;
             }
         };
-        if v.get("status").is_some() {
+        if let Some(status) = v.get("status") {
+            if status == "importing" {
+                let label = v.get("label").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let pct = v.get("pct").and_then(Value::as_i64).unwrap_or(-1);
+                self.emit(Event::Stage { label, pct });
+            }
             return;
         }
         let Some(r) = self.requests.remove(id) else { return };
@@ -512,6 +592,9 @@ impl Driver {
 
     /// Sends the next rebuild when the worker is free and the document moved.
     fn pump(&mut self) {
+        if self.dirty {
+            self.supersede();
+        }
         if self.flight.is_some() || !self.dirty || self.worker.is_none() {
             return;
         }
@@ -551,16 +634,21 @@ impl Driver {
             // Refused before a byte was written: over the frame limit.
             if e.kind() == ErrorKind::InvalidInput {
                 self.dirty = false;
+                self.superseding = false;
                 let message = format!("the document is too large to send to the engine: {e}");
                 return self.emit(Event::Failed { revision: self.revision, message, feature_id: None });
             }
             // The reader reports the worker's end, which restarts it and sends this again.
             self.edit_at = Some(edit_at);
+            self.lone = false;
+            self.superseding = false;
             return;
         }
         self.held = Some(held);
         self.unbuilt = None;
         self.dirty = false;
+        let replaces = std::mem::take(&mut self.superseding);
+        self.hurry = false;
         self.flight = Some(Flight {
             id,
             revision: self.revision,
@@ -568,6 +656,12 @@ impl Driver {
             edit_at,
             sent_at: Instant::now(),
             full,
+            stopped: false,
+            superseded: false,
+            replaces,
+            lone: std::mem::take(&mut self.lone),
+            answering: false,
+            streamed: 0,
             assembly: Assembly::default(),
             bytes: 0,
             frames: 0,
@@ -575,8 +669,30 @@ impl Driver {
         });
     }
 
+    /// Cancels the rebuild in flight for the edit waiting, see [`Client`]. The cancelled reply sends the newest
+    /// whole, since the worker may or may not have taken the cancelled delta.
+    fn supersede(&mut self) {
+        let (Some(worker), Some(f), Some(build)) = (self.worker.as_mut(), self.flight.as_mut(), self.build_time) else {
+            return;
+        };
+        if f.stopped || f.superseded || f.answering {
+            return;
+        }
+        if !self.hurry && (f.replaces || !f.lone) {
+            return;
+        }
+        if f.sent_at.elapsed() + SUPERSEDE_COST >= build.saturating_sub(SUPERSEDE_COST) {
+            return;
+        }
+        f.superseded = true;
+        self.next_id += 1;
+        let text = json!({"op": "cancel", "id": format!("cx{}", self.next_id), "target": f.id}).to_string();
+        let _ = worker.send(text);
+    }
+
     /// Ends the current rebuild without a mesh and has the document sent again, at the revision it is at.
     fn retry(&mut self, whole: bool) {
+        self.hurry = false;
         if let Some(f) = self.flight.take() {
             self.edit_at = Some(self.edit_at.map_or(f.edit_at, |e| e.min(f.edit_at)));
         }
@@ -602,9 +718,21 @@ impl Driver {
         let t0 = Instant::now();
         match m {
             Message::Binary(bytes) => {
+                f.answering = true;
                 let step = f.assembly.take_binary(&bytes, &self.cache);
                 f.decode += t0.elapsed();
                 match step {
+                    Ok(Step::More)
+                        if f.load == self.loads
+                            && !f.superseded
+                            && !f.stopped
+                            && f.assembly.bodies.len() > f.streamed =>
+                    {
+                        let bodies = f.assembly.bodies[f.streamed..].to_vec();
+                        f.streamed = f.assembly.bodies.len();
+                        let p = Event::Partial { revision: f.revision, bodies, total: f.assembly.manifest_len() };
+                        self.emit(p);
+                    }
                     Ok(Step::More) => {}
                     Ok(Step::Done) => self.finish(),
                     Err(e) => self.bad_reply(e),
@@ -631,6 +759,13 @@ impl Driver {
                 }
                 if v.get("ok").and_then(Value::as_bool) != Some(true) {
                     if v.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                        if f.stopped {
+                            let revision = f.revision;
+                            self.flight = None;
+                            self.held = None;
+                            return self.emit(Event::Stopped { revision });
+                        }
+                        self.superseding = f.superseded;
                         return self.retry(true);
                     }
                     let revision = f.revision;
@@ -673,9 +808,11 @@ impl Driver {
 
     fn finish(&mut self) {
         let Some(f) = self.flight.take() else { return };
+        self.hurry = false;
         if f.load != self.loads {
             return;
         }
+        let opened = std::mem::take(&mut self.opening);
         let a = f.assembly;
         if let (Some(ids), Some(doc)) = (a.result.get("bodyIds"), self.doc.as_mut()) {
             doc.insert("bodyIds".into(), ids.clone());
@@ -683,6 +820,11 @@ impl Driver {
         self.cache.replace(&a.bodies);
         self.crashed_on = None;
         let now = Instant::now();
+        // An open, or a whole resend after a crash or resync, takes much longer than a drag's rebuild.
+        if !opened && (!f.full || f.replaces) {
+            let took = now - f.sent_at;
+            self.build_time = Some(self.build_time.map_or(took, |b| (b * 3 + took) / 4));
+        }
         let mesh = Mesh {
             revision: f.revision,
             bodies: a.bodies,
@@ -707,6 +849,7 @@ impl Driver {
         let (how, tail) = w.reap();
         let _ = writeln!(io::stderr(), "[client] worker ended: {how} ({why})");
         self.held = None;
+        self.superseding = false;
         for (_, r) in self.requests.drain() {
             let _ = r.send(Err(refused("the geometry kernel stopped while working on this")));
         }

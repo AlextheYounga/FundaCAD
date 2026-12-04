@@ -19,7 +19,7 @@ use crate::i18n::{t, tr};
 pub const EXT: &str = "fplugin";
 pub const FORMAT: u64 = 1;
 /// The host API this build offers, `major.minor`. A package built against another major or a newer minor is refused.
-pub const HOST_API: (u64, u64) = (1, 0);
+pub const HOST_API: (u64, u64) = (1, 3);
 const MAX_FILE: u64 = 64 << 20;
 const MAX_UNPACKED: u64 = 256 << 20;
 const MAX_ENTRIES: usize = 4096;
@@ -156,7 +156,7 @@ fn read_within(bytes: &[u8], max: u64) -> Result<BTreeMap<String, Vec<u8>>, Stri
     Ok(out)
 }
 
-fn host_api_ok(v: &str) -> bool {
+pub fn host_api_ok(v: &str) -> bool {
     let mut parts = v.split('.').map(str::parse::<u64>);
     match (parts.next(), parts.next()) {
         (Some(Ok(major)), Some(Ok(minor))) => major == HOST_API.0 && minor <= HOST_API.1,
@@ -186,6 +186,12 @@ pub fn check_manifest(entries: &BTreeMap<String, Vec<u8>>) -> Result<Manifest, S
         if !wasm.starts_with(b"\0asm") {
             return Err(format!("{path} is not WebAssembly"));
         }
+    }
+    if let Some(path) = m.logic.as_deref() {
+        if !logic_path_ok(path) {
+            return Err(format!("logic names {path}, which is not a plain .wasm path"));
+        }
+        super::logic::check(&entries[path]).map_err(|e| format!("{path} does not load: {e}"))?;
     }
     Ok(m)
 }
@@ -368,6 +374,33 @@ fn read_tree(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     Ok(out)
 }
 
+pub fn logic_path_ok(path: &str) -> bool {
+    super::logic::asset_name_ok(path) && path.ends_with(".wasm")
+}
+
+/// The digests of the files the app runs, as the consent record keeps them.
+fn files_record(dir: &Path, m: &Manifest) -> Result<Value, String> {
+    let sum = |name: &str| -> Result<String, String> {
+        std::fs::read(dir.join(name)).map(|b| hex(&Sha256::digest(b))).map_err(|e| format!("{name}: {e}"))
+    };
+    let mut files = serde_json::Map::new();
+    files.insert("manifest.json".into(), sum("manifest.json")?.into());
+    if let Some(logic) = &m.logic {
+        files.insert(logic.clone(), sum(logic)?.into());
+    }
+    Ok(Value::Object(files))
+}
+
+/// Refuses an installed package whose manifest or logic changed since the install recorded them.
+pub fn files_unchanged(dir: &Path, m: &Manifest) -> Result<(), String> {
+    let record = std::fs::read(dir.join(RECORD)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let agreed = record.as_ref().and_then(|r| r.get("files")).ok_or("its install record keeps no file digests")?;
+    if *agreed != files_record(dir, m)? {
+        return Err("its files changed since the install was agreed to".into());
+    }
+    Ok(())
+}
+
 /// Checks the staged files are still the ones consented to, writes the consent record into the staging folder and
 /// renames it into place. What was installed before stays untouched until the new copy is in.
 pub fn install(c: &Candidate) -> Result<PathBuf, String> {
@@ -392,6 +425,7 @@ pub fn install(c: &Candidate) -> Result<PathBuf, String> {
         }})),
         "official": c.trust == Trust::Official,
         "consented": {"grants": m.grants, "hosts": m.hosts},
+        "files": files_record(&c.staging, m)?,
         "installedAt": now(),
         "source": c.file_name,
     });

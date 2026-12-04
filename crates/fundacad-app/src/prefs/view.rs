@@ -7,7 +7,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 use super::mcp::{self, Host};
-use super::navigation::{self, PivotPref, TwoFinger, Wheel};
+use super::navigation::{self, PivotPref, Smoothing, TwoFinger, Wheel};
 use super::render_mode::{self, RenderMode};
 use super::units::{self, Unit};
 use super::{Background, SIZES};
@@ -85,8 +85,6 @@ impl Page {
     }
 }
 
-/// The Smoothing steps, seconds, FundaCAD 1's slider from 0 to 0.3 at its default and a few stops either side.
-const SMOOTH_STEP: f32 = 0.005;
 /// FundaCAD 1's Experimental limits and their defaults, shown inert until the path tracer reads them.
 const LIMITS: [(&str, &str, bool); 7] = [
     ("envWidth", "2048", false),
@@ -179,6 +177,13 @@ impl PrefsWindow {
             // close reads this window, which is being updated while its key handler runs.
             if !crate::ui::select::close_open(cx) {
                 window.defer(cx, close);
+            }
+        } else if k.key == "tab" && !(m.control || m.platform || m.alt) {
+            cx.stop_propagation();
+            if m.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
             }
         }
     }
@@ -399,7 +404,7 @@ impl PrefsWindow {
             .hint(t("prefs.performance.hint"))
             .child(prefs_card::hint(t_, t("prefs.potato.hint")));
         vec![
-            cell(off(mode_card)),
+            cell(mode_card),
             cell(
                 PrefsCard::new("pc-reflections", t("prefs.reflections.title"))
                     .control(rooms)
@@ -431,14 +436,9 @@ impl PrefsWindow {
 
     fn navigation(&self, t_: &Theme) -> Vec<AnyElement> {
         let nav = navigation::current();
-        let set_smooth: Rc<dyn Fn(f32, &mut App)> = Rc::new(|f, cx| {
-            let s = slider_value(0., navigation::MAX_SMOOTH, SMOOTH_STEP, f);
-            if (s - navigation::current().smooth_time).abs() > 1e-6 {
-                navigation::set(cx, |n| n.smooth_time = s);
-            }
-        });
+        let smooths = Smoothing::ALL.map(|m| (m, t(&format!("prefs.smoothing.{}", m.id()))));
         let smooth =
-            slider(t_, "prefs-smoothing", slider_frac(0., navigation::MAX_SMOOTH, nav.smooth_time), Some(set_smooth));
+            seg("prefs-smoothing", smooths, nav.smoothing, |m, _, cx| navigation::set(cx, |n| n.smoothing = m));
         let wheels = Wheel::ALL.map(|w| (w, t(&format!("prefs.scrolling.{}", w.id()))));
         let wheels = seg("prefs-wheel-device", wheels, nav.wheel, |w, _, cx| navigation::set(cx, |n| n.wheel = w));
         let fingers = TwoFinger::ALL.map(|f| (f, t(&format!("prefs.twoFinger.{}", f.id()))));
@@ -446,15 +446,13 @@ impl PrefsWindow {
             seg("prefs-touchpad-scroll", fingers, nav.two_finger, |f, _, cx| navigation::set(cx, |n| n.two_finger = f));
         let pivots = PivotPref::ALL.map(|p| (p, t(&format!("prefs.orbitPivot.{}", p.id()))));
         let pivots = seg("prefs-orbit-pivot", pivots, nav.pivot, |p, _, cx| navigation::set(cx, |n| n.pivot = p));
-        let readout = format!("{} s", (nav.smooth_time * 1000.).round() / 1000.);
         let mouse =
             PrefsCard::new("pc-mouse-keys", t("prefs.mouseKeys.title")).child(crate::plugins::navigation::section(t_));
         vec![
             cell(
                 PrefsCard::new("pc-smoothing", t("prefs.smoothing.title"))
-                    .control(prefs_card::readout(t_, readout))
-                    .child(smooth)
-                    .child(prefs_card::hint(t_, t("prefs.smoothing.hint"))),
+                    .control(smooth)
+                    .hint(t("prefs.smoothing.hint")),
             ),
             cell(
                 PrefsCard::new("pc-orbit-pivot", t("prefs.orbitPivot.title"))
@@ -571,23 +569,38 @@ impl PrefsWindow {
         vec![wide(live_card), wide(status), wide(connect)]
     }
 
-    fn plugins(&self, t_: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn plugins(&self, t_: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let browsing = crate::plugins::browse::showing(cx);
+        let tabs = crate::ui::Tabs::new("plugins-tabs", if browsing { "browse" } else { "installed" })
+            .tab("installed", t("plugins.tab.installed"), false)
+            .tab("browse", t("plugins.tab.browse"), false)
+            .on_change(|v, _, cx| crate::plugins::browse::show(v.as_ref() == "browse", cx));
+        let add = wide(
+            PrefsCard::new("pc-plugins-add", t("plugins.add.title"))
+                .hint(t("plugins.add.package"))
+                .child(crate::plugins::manager::add(t_, cx)),
+        );
+        let pending = crate::plugins::manager::pending(cx);
+        let mut cards = vec![wide(tabs)];
+        if browsing {
+            if pending {
+                cards.push(add);
+            }
+            cards.extend(crate::plugins::browse::view(t_, window, cx).into_iter().map(wide));
+            return cards;
+        }
         let installed = wide(
             PrefsCard::new("pc-plugins", t("plugins.title"))
                 .hint(t("plugins.installedHint"))
                 .child(crate::plugins::manager::list(t_, cx))
                 .child(prefs_card::hint(t_, t("plugins.offKeepsData"))),
         );
-        let add = wide(
-            PrefsCard::new("pc-plugins-add", t("plugins.add.title"))
-                .hint(t("plugins.add.package"))
-                .child(crate::plugins::manager::add(t_, cx)),
-        );
-        if crate::plugins::manager::pending(cx) {
-            vec![add, installed]
+        if pending {
+            cards.extend([add, installed]);
         } else {
-            vec![installed, add]
+            cards.extend([installed, add]);
         }
+        cards
     }
 
     fn experimental(&self, t_: &Theme) -> Vec<AnyElement> {
@@ -626,7 +639,7 @@ impl PrefsWindow {
 }
 
 impl Render for PrefsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t_ = cx.theme().clone();
         let t_ = &t_;
         let mut context = KeyContext::default();
@@ -637,7 +650,7 @@ impl Render for PrefsWindow {
             Page::Navigation => self.navigation(t_),
             Page::Access => self.access(t_, cx),
             Page::Mcp => self.mcp(t_, cx),
-            Page::Plugins => self.plugins(t_, cx),
+            Page::Plugins => self.plugins(t_, window, cx),
             Page::Experimental => self.experimental(t_),
             Page::Shortcuts => Vec::new(),
         };

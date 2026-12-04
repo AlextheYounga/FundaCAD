@@ -2,33 +2,43 @@
 //! in the engine as before; its window side, Vue in FundaCAD 1, is a native module here behind the same manifest, so
 //! the bundled ones are ported to Rust and a third party plugin's manifest and geometry still load.
 
+pub mod browse;
+pub mod catalog;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
 mod device_tick;
 pub(crate) mod extra_params;
 pub mod features;
+pub mod forms;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
 pub mod gamepad;
+pub mod logic;
 pub mod manager;
 pub mod manifest;
 pub mod navigation;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
 mod onshape;
-#[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
+#[cfg(test)]
 mod organic;
 pub mod package;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
 mod printing;
+mod running;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
+#[cfg(test)]
 mod screws;
 #[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
 pub mod spacemouse;
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
-#[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
+#[cfg(test)]
 mod texture;
-#[cfg_attr(not(feature = "dev-plugins"), allow(dead_code))]
+mod throttle;
+#[cfg(test)]
+#[allow(dead_code, reason = "the native as it was, which the package forms are held to")]
 mod toolbox;
+pub mod ui_tree;
+pub mod view_hook;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -50,6 +60,8 @@ const SEEN_KEY: &str = "pluginsSeen";
 const DISABLED_FILE: &str = "disabled_ids.json";
 const RECORD_FILE: &str = "installed.json";
 const PLUGIN_DIR_ENV: &str = "FUNDACAD_PLUGIN_DIR";
+/// Where the engine reads the plugins shipped beside the exe, records free (fundacad-geom plugins/mod.rs).
+const SHIPPED_ENV: &str = "FUNDACAD_SHIPPED_PLUGIN_DIR";
 /// Set once the Navigation plugin's switch was carried over to Preferences, Navigation.
 const NAVIGATION_MOVED_KEY: &str = "navigationMoved";
 const NAVIGATION_ID: &str = "FundaCAD.Navigation";
@@ -84,15 +96,7 @@ const NATIVES: &[Native] = &[
     #[cfg(feature = "dev-plugins")]
     onshape::NATIVE,
     #[cfg(feature = "dev-plugins")]
-    organic::NATIVE,
-    #[cfg(feature = "dev-plugins")]
     printing::NATIVE,
-    #[cfg(feature = "dev-plugins")]
-    screws::NATIVE,
-    #[cfg(feature = "dev-plugins")]
-    texture::NATIVE,
-    #[cfg(feature = "dev-plugins")]
-    toolbox::NATIVE,
     #[cfg(feature = "dev-plugins")]
     spacemouse::NATIVE,
     #[cfg(feature = "dev-plugins")]
@@ -101,6 +105,30 @@ const NATIVES: &[Native] = &[
 
 /// The rail tools plugins add to the application's groups, hidden while their plugin is off.
 pub const RAIL_TOOLS: &[&str] = &["texture", "node-body"];
+
+/// A package command that keeps the id a rail tool or a native command had, so the rail, palette and shortcuts
+/// find it: (plugin id, its command, that id).
+pub const RAIL_ALIASES: &[(&str, &str, &str)] = &[
+    ("FundaCAD.Texture", "texture", "texture"),
+    ("FundaCAD.Screws", "fasteners", "fasteners"),
+    ("FundaCAD.Organic", "node-body", "node-body"),
+    ("FundaCAD.PrintToolbox", "print-teardrop", "print-teardrop"),
+    ("FundaCAD.PrintToolbox", "print-roof-bridge", "print-roof-bridge"),
+    ("FundaCAD.PrintToolbox", "print-counterbore-bridge", "print-counterbore-bridge"),
+    ("FundaCAD.PrintToolbox", "print-sacrificial-layer", "print-sacrificial-layer"),
+    ("FundaCAD.PrintToolbox", "print-thread-ribs", "print-thread-ribs"),
+    ("FundaCAD.PrintToolbox", "print-zip-tie-channel", "print-zip-tie-channel"),
+    ("FundaCAD.PrintToolbox", "print-elephant-foot-chamfer", "print-elephant-foot-chamfer"),
+    ("FundaCAD.PrintToolbox", "print-vertical-fillet", "print-vertical-fillet"),
+];
+
+/// The palette id of a package's command, the rail tool's own id when it stands in for one.
+pub fn command_id(plugin: &str, cmd: &str) -> String {
+    RAIL_ALIASES
+        .iter()
+        .find(|(p, c, _)| manifest::same_id(p, plugin) && *c == cmd)
+        .map_or_else(|| format!("{plugin}.{cmd}"), |(_, _, rail)| (*rail).to_owned())
+}
 
 /// The settings a native plugin draws under its row.
 pub fn settings_of(id: &str) -> Option<fn(&crate::theme::Theme, &App) -> AnyElement> {
@@ -118,6 +146,8 @@ pub struct Found {
     pub native: bool,
     /// Why it does not load, shown in the list.
     pub problem: Option<String>,
+    /// From a root without records, so part of the app's own install: its logic runs without an install record.
+    pub shipped: bool,
 }
 
 impl Found {
@@ -127,6 +157,7 @@ impl Found {
         match (&self.manifest.geometry_wasm, &self.dir) {
             (Some(wasm), Some(dir)) => dir.join(wasm).is_file(),
             (Some(_), None) => false,
+            (None, Some(dir)) if !self.native => self.manifest.logic.as_ref().is_some_and(|l| dir.join(l).is_file()),
             (None, _) => self.native,
         }
     }
@@ -157,25 +188,44 @@ fn checkout_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
 }
 
-/// The engine's order: FUNDACAD_PLUGIN_DIR, the user's folder, then a debug build's checkout plugins/, which holds only
-/// what FundaCAD ships and so needs no records.
+/// The engine's order: FUNDACAD_PLUGIN_DIR, the user's folder, a `dev-plugins` build's plugins/ beside its exe, then a
+/// debug build's checkout plugins/. The last two hold only what FundaCAD ships and so need no records.
 pub fn roots() -> Vec<Root> {
-    let mut out: Vec<Root> = Vec::new();
     let env = std::env::var_os(PLUGIN_DIR_ENV).filter(|d| !d.is_empty()).map(PathBuf::from);
+    let checkout = cfg!(debug_assertions).then(checkout_root);
+    roots_from(env.into_iter().chain(user_root()), shipped_root(), checkout)
+}
+
+fn roots_from(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    shipped: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+) -> Vec<Root> {
+    let mut out: Vec<Root> = Vec::new();
     let repo = checkout_root();
-    for dir in env.into_iter().chain(user_root()) {
+    for dir in dirs {
         if !out.iter().any(|r| same_dir(&r.dir, &dir)) {
             // The engine never reads the checkout's switches, its plugins/ holds only what FundaCAD ships.
             let records = !same_dir(&dir, &repo);
             out.push(Root { dir, records });
         }
     }
-    if cfg!(debug_assertions) {
-        if !out.iter().any(|r| same_dir(&r.dir, &repo)) {
-            out.push(Root { dir: repo, records: false });
+    for dir in shipped.into_iter().chain(checkout) {
+        if !out.iter().any(|r| same_dir(&r.dir, &dir)) {
+            out.push(Root { dir, records: false });
         }
     }
     out
+}
+
+/// The plugins/ folder beside the exe, which only a `dev-plugins` build reads.
+fn shipped_root() -> Option<PathBuf> {
+    shipped_beside(&std::env::current_exe().ok()?, cfg!(feature = "dev-plugins"))
+}
+
+fn shipped_beside(exe: &Path, compiled: bool) -> Option<PathBuf> {
+    let dir = exe.parent()?.join("plugins");
+    (compiled && dir.is_dir()).then_some(dir)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -207,7 +257,7 @@ pub fn discover(roots: &[Root], natives: &[&str]) -> Vec<Found> {
         .filter_map(|m| {
             Manifest::parse(m).map_err(|e| log::warn!("a native plugin's manifest does not read: {e}")).ok()
         })
-        .map(|manifest| Found { manifest, dir: None, native: true, problem: None })
+        .map(|manifest| Found { manifest, dir: None, native: true, problem: None, shipped: false })
         .collect();
     for root in roots {
         let Ok(rd) = std::fs::read_dir(&root.dir) else { continue };
@@ -232,7 +282,13 @@ pub fn discover(roots: &[Root], natives: &[&str]) -> Vec<Found> {
                         enabled_by_default: true,
                         ..Default::default()
                     };
-                    out.push(Found { manifest: m, dir: Some(dir), native: false, problem: Some(why) });
+                    out.push(Found {
+                        manifest: m,
+                        dir: Some(dir),
+                        native: false,
+                        problem: Some(why),
+                        shipped: !root.records,
+                    });
                     continue;
                 }
             };
@@ -250,11 +306,11 @@ pub fn discover(roots: &[Root], natives: &[&str]) -> Vec<Found> {
                 Some(_) => {}
                 None => {
                     let problem = if manifest.kind == "package" {
-                        manifest.logic.is_some().then(|| crate::i18n::t("plugins.needsHost"))
+                        None
                     } else {
                         manifest.geometry_wasm.is_none().then(|| crate::i18n::t("plugins.engine.fc1Only"))
                     };
-                    out.push(Found { manifest, dir: Some(dir), native: false, problem });
+                    out.push(Found { manifest, dir: Some(dir), native: false, problem, shipped: !root.records });
                 }
             }
         }
@@ -313,36 +369,15 @@ struct Host {
 
 impl Global for Host {}
 
-/// The switches for code that runs without the app at hand, the viewport's input and the settings readers.
-static OFF: std::sync::RwLock<BTreeSet<String>> = std::sync::RwLock::new(BTreeSet::new());
-/// The ids found, None until the host is installed.
-static FOUND: std::sync::RwLock<Option<BTreeSet<String>>> = std::sync::RwLock::new(None);
-
-fn mirror(off: &BTreeSet<String>) {
-    *OFF.write().unwrap_or_else(std::sync::PoisonError::into_inner) = off.clone();
-}
-
-fn mirror_found(found: &[Found]) {
-    let ids = found.iter().map(|f| f.manifest.id.to_ascii_lowercase()).collect();
-    *FOUND.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ids);
-}
-
-/// `enabled` without the app, every plugin on until the host is installed.
-pub fn on_now(id: &str) -> bool {
-    let found = FOUND.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    found.as_ref().is_none_or(|f| f.contains(&id.to_ascii_lowercase()))
-        && !OFF.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|o| manifest::same_id(o, id))
-}
-
 /// Whether a History step of type `ty` reopens in a plugin's own tool, for its Edit item.
 pub fn reopens(ty: &str) -> bool {
-    ty == organic::TYPE && on_now(organic::ID)
+    forms::form(ty).is_some_and(|f| f.reopens) && view_hook::handles(ty)
 }
 
 /// Whether a step is a plugin tool's body still waiting for its first input, whose build error History leaves
 /// unmarked while that tool runs.
 pub fn waiting(f: &serde_json::Map<String, serde_json::Value>) -> bool {
-    organic::waiting(f)
+    f.get("type").and_then(serde_json::Value::as_str).and_then(forms::form).is_some_and(|form| form.waiting(f))
 }
 
 /// Found and switched on. One that is not installed is off.
@@ -370,7 +405,9 @@ pub fn set_enabled(cx: &mut App, id: &str, on: bool) {
         host.off.insert(id.to_owned());
     }
     let off = host.off.clone();
-    mirror(&off);
+    let mut found = std::mem::take(&mut host.found);
+    running::sync(&mut found, &off, cx);
+    cx.default_global::<Host>().found = found;
     crate::settings::set(cx, DISABLED_KEY, &off);
     tell_engine(&off);
     cx.refresh_windows();
@@ -419,12 +456,20 @@ pub fn add_settings(
 
 pub fn has_settings(cx: &App, plugin: &str) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.settings.iter().any(|(p, _)| manifest::same_id(p, plugin)))
+        || running::has_settings(cx, plugin)
 }
 
 /// The settings `plugin` adds under its row, while it is on.
 pub fn settings(cx: &mut App, plugin: &str, t: &crate::theme::Theme) -> Option<AnyElement> {
-    let f = cx.try_global::<Host>()?.settings.iter().find(|(p, _)| manifest::same_id(p, plugin))?.1.clone();
-    enabled(cx, plugin).then(|| f(t, cx))
+    if !enabled(cx, plugin) {
+        return None;
+    }
+    let native =
+        cx.try_global::<Host>()?.settings.iter().find(|(p, _)| manifest::same_id(p, plugin)).map(|s| s.1.clone());
+    match native {
+        Some(f) => Some(f(t, cx)),
+        None => running::settings(cx, plugin, t),
+    }
 }
 
 /// The rows the running plugins add to the menu of a body whose faces `owners` made.
@@ -442,11 +487,11 @@ pub fn install(viewport: &Entity<Viewport>, window: &mut Window, cx: &mut App) {
     if crate::safe_mode::active().is_some() {
         // Off rather than missing, so the rail tools and commands they would add stay hidden.
         let off = discover(&[], &natives).into_iter().map(|f| f.manifest.id).collect();
-        mirror_found(&[]);
         cx.set_global(Host { off, ..Default::default() });
         manager::install(window, cx);
         return;
     }
+    viewport.update(cx, |v, _| v.add_hook(std::rc::Rc::new(view_hook::Views)));
     let found = discover(&roots(), &natives);
     let disabled: Vec<String> = crate::settings::get(cx, DISABLED_KEY).unwrap_or_default();
     let migrated = crate::settings::get::<bool>(cx, NAVIGATION_MOVED_KEY).unwrap_or(false);
@@ -463,15 +508,19 @@ pub fn install(viewport: &Entity<Viewport>, window: &mut Window, cx: &mut App) {
         crate::settings::set(cx, DISABLED_KEY, &off);
     }
     tell_engine(&off);
-    mirror(&off);
-    mirror_found(&found);
-    cx.set_global(Host { found, off, ..Default::default() });
+    cx.set_global(running::HostViewport(viewport.downgrade()));
+    cx.set_global(Host { found: found.clone(), off: off.clone(), ..Default::default() });
     manager::install(window, cx);
     let mut views = Vec::new();
     for n in NATIVES {
         views.push((n.install)(viewport, window, cx));
     }
-    cx.global_mut::<Host>().views = views;
+    views.push(cx.new(|_| running::PanelHost).into());
+    // After the natives, so no package command takes an id one of them registered.
+    let mut found = found;
+    running::sync(&mut found, &off, cx);
+    let host = cx.global_mut::<Host>();
+    (host.found, host.views) = (found, views);
 }
 
 /// Finds the plugins again after an install or an uninstall. The engine sees the change on its own next look. The
@@ -486,11 +535,11 @@ pub fn rescan(cx: &mut App, removed: Option<&str>) {
         seen.retain(|s| !manifest::same_id(s, id));
     }
     let (off, seen) = settle_disabled(&found, &disabled, &seen);
+    let mut found = found;
+    running::sync(&mut found, &off, cx);
     let host = cx.default_global::<Host>();
     host.off = off.clone();
     host.found = found.clone();
-    mirror(&off);
-    mirror_found(&found);
     crate::settings::set(cx, SEEN_KEY, &seen);
     crate::settings::set(cx, DISABLED_KEY, &off);
     tell_engine(&off);
@@ -507,12 +556,17 @@ pub fn views(cx: &App) -> Vec<AnyView> {
     cx.try_global::<Host>().map(|h| h.views.clone()).unwrap_or_default()
 }
 
-/// Points a release engine at the user's plugins when nothing else names a folder, as the debug one reads the checkout.
+/// Points a release engine at the user's plugins when nothing else names a folder, as the debug one reads the checkout,
+/// and at the plugins shipped beside the exe.
 pub fn worker(cmd: WorkerCommand) -> WorkerCommand {
     if crate::safe_mode::active().is_some() {
         // Empty rather than unset: one inherited from the shell would load them.
         return cmd.env(PLUGIN_DIR_ENV, "");
     }
+    let cmd = match shipped_root() {
+        Some(dir) => cmd.env(SHIPPED_ENV, dir),
+        None => cmd,
+    };
     if std::env::var_os(PLUGIN_DIR_ENV).is_some_and(|d| !d.is_empty()) {
         return cmd;
     }

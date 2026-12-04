@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::manifest::{self, Manifest};
-use super::{discover, screws, settle_disabled, write_disabled, Found, Root, DISABLED_FILE, NATIVES, RECORD_FILE};
+use super::{
+    discover, roots_from, settle_disabled, shipped_beside, write_disabled, Found, Root, DISABLED_FILE, NATIVES,
+    RECORD_FILE,
+};
 
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("funda-plugins-{name}-{}", std::process::id()));
@@ -35,6 +38,8 @@ fn a_release_build_bundles_only_the_core() {
     }
 }
 
+const SCREWS: &str = include_str!("../../../../plugins/FundaCAD.Screws/manifest.json");
+
 #[test]
 fn the_bundled_manifests_read() {
     for n in NATIVES {
@@ -42,7 +47,7 @@ fn the_bundled_manifests_read() {
         assert_eq!(m.kind, "builtin");
         assert!(m.enabled_by_default, "{}", m.id);
     }
-    let screws = Manifest::parse(screws::NATIVE.manifest).unwrap();
+    let screws = Manifest::parse(SCREWS).unwrap();
     assert_eq!(screws.shape_generators, ["fastener"]);
     assert_eq!(screws.name_in("de"), "Verbindungselemente");
     assert_eq!(screws.name_in("xx"), "Fasteners");
@@ -90,13 +95,14 @@ fn discovery_needs_consent_in_a_recorded_root_and_the_first_id_wins() {
     std::fs::create_dir_all(repo.join("Broken")).unwrap();
     std::fs::write(repo.join("Broken/manifest.json"), "{").unwrap();
     let roots = [Root { dir: user.clone(), records: true }, Root { dir: repo.clone(), records: false }];
-    let found = discover(&roots, &[screws::NATIVE.manifest]);
+    let found = discover(&roots, &[SCREWS]);
     let ids: Vec<&str> = found.iter().map(|f| f.manifest.id.as_str()).collect();
     assert_eq!(ids, ["FundaCAD.Screws", "Acme.Knurl", "Broken"]);
     assert!(found[0].native && found[0].dir.as_deref() == Some(repo.join("FundaCAD.Screws").as_path()));
     assert_eq!(found[0].manifest.feature_types, ["knurl"], "a native takes its folder's engine part");
     assert_eq!(found[1].dir.as_deref(), Some(agreed.as_path()));
     assert!(found[1].problem.is_none() && found[2].problem.is_some());
+    assert!(!found[1].shipped && found[2].shipped, "only a root without records is the app's own");
     assert_eq!(found[1].engine_part().as_deref(), Some("features knurl"));
     let _ = std::fs::remove_dir_all(user);
     let _ = std::fs::remove_dir_all(repo);
@@ -106,7 +112,7 @@ fn discovery_needs_consent_in_a_recorded_root_and_the_first_id_wins() {
 fn off_by_default_switches_off_once_and_the_choice_then_holds() {
     let mut quiet = Manifest::parse(r#"{"id":"A.Pad","name":"Pad","version":"1","kind":"panel","grants":[]}"#).unwrap();
     quiet.enabled_by_default = false;
-    let found = vec![Found { manifest: quiet, dir: None, native: false, problem: None }];
+    let found = vec![Found { manifest: quiet, dir: None, native: false, problem: None, shipped: false }];
     let (off, seen) = settle_disabled(&found, &[], &[]);
     assert_eq!(off, BTreeSet::from(["A.Pad".to_owned()]));
     assert_eq!(seen, ["A.Pad"]);
@@ -135,22 +141,57 @@ fn the_engine_reads_the_switches_as_a_list() {
 }
 
 #[test]
-fn a_fastener_is_stored_as_an_import_with_its_spec() {
-    let spec = screws_spec();
-    let reply = json!({"geom": "abc", "solid": true, "volume": 1.0}).as_object().unwrap().clone();
-    let f = screws::feature("f3", &spec, &reply).unwrap();
-    assert_eq!(f["type"], "import");
-    assert_eq!(f["format"], "brep");
-    assert_eq!(f["name"], "ISO 4762 M3x5");
-    assert_eq!(f["generatedBy"], json!({"plugin": "FundaCAD.Screws", "spec": spec}));
-    let keys: Vec<&String> = f.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["id", "type", "format", "name", "geom", "solid", "generatedBy"]);
-    let doc = json!({"features": [f]}).as_object().unwrap().clone();
-    assert_eq!(screws::spec_of(&doc, &["f3".into()]), Some(spec));
-    assert_eq!(screws::spec_of(&doc, &["f9".into()]), None);
-    assert!(screws::feature("f3", &screws_spec(), &serde_json::Map::new()).is_err());
+fn only_a_plugins_build_reads_the_plugins_beside_its_exe() {
+    let install = temp("shipped");
+    let exe = install.join("fundacad-app.exe");
+    assert_eq!(shipped_beside(&exe, true), None, "no folder, no root");
+    std::fs::create_dir_all(install.join("plugins")).unwrap();
+    assert_eq!(shipped_beside(&exe, true), Some(install.join("plugins")));
+    assert_eq!(shipped_beside(&exe, false), None, "a build without the plugins ignores the folder");
+    let _ = std::fs::remove_dir_all(install);
 }
 
-fn screws_spec() -> serde_json::Value {
-    json!({"kind": "screw", "name": "ISO 4762 M3x5"})
+#[test]
+fn the_shipped_root_needs_no_records_and_comes_after_the_user_root() {
+    let user = temp("roots-user");
+    let shipped = temp("roots-shipped");
+    let roots = roots_from([user.clone()], Some(shipped.clone()), None);
+    assert_eq!(roots, [Root { dir: user.clone(), records: true }, Root { dir: shipped.clone(), records: false }]);
+    let once = roots_from([shipped.clone()], Some(shipped.clone()), None);
+    assert_eq!(once, [Root { dir: shipped.clone(), records: true }], "a folder named twice is read once");
+    assert_eq!(roots_from([user.clone()], None, None), [Root { dir: user.clone(), records: true }]);
+    let _ = std::fs::remove_dir_all(user);
+    let _ = std::fs::remove_dir_all(shipped);
+}
+
+#[test]
+fn a_package_with_logic_runs_when_its_component_is_there() {
+    let dir = temp("logic-runs");
+    let m = Manifest {
+        id: "Acme.Panel".into(),
+        kind: "package".into(),
+        logic: Some("logic.wasm".into()),
+        ..Default::default()
+    };
+    let f = Found { manifest: m, dir: Some(dir.clone()), native: false, problem: None, shipped: false };
+    assert!(!f.runs());
+    std::fs::write(dir.join("logic.wasm"), b"x").unwrap();
+    assert!(f.runs());
+    let bare = Manifest { id: "Acme.Bare".into(), kind: "package".into(), ..Default::default() };
+    assert!(!Found { manifest: bare, dir: Some(dir), native: false, problem: None, shipped: false }.runs());
+}
+
+#[test]
+fn a_rail_alias_names_a_rail_tool_and_other_package_commands_keep_their_plugin_prefix() {
+    for (plugin, cmd, rail) in super::RAIL_ALIASES {
+        let print = crate::ribbon::PRINT.iter().any(|t| t.action == *rail);
+        if *rail != "fasteners" {
+            assert!(print || super::RAIL_TOOLS.contains(rail), "{rail} is a rail tool");
+            assert!(crate::shell::rail::model::ribbon_tool(rail).is_some(), "the rail draws {rail}");
+        }
+        assert_eq!(super::command_id(plugin, cmd), *rail);
+        assert_eq!(super::command_id(&plugin.to_lowercase(), cmd), *rail);
+    }
+    assert_eq!(super::command_id("FundaCAD.Texture", "other"), "FundaCAD.Texture.other");
+    assert_eq!(super::command_id("Some.Plugin", "texture"), "Some.Plugin.texture");
 }

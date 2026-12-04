@@ -9,13 +9,14 @@ How to build a FundaCAD 2 plugin: what goes in a `.fplugin` package, what the ma
 | `.fplugin` read, checks, digest, ed25519 signature | built (`crates/fundacad-app/src/plugins/package.rs`) |
 | Install by File, Open, by dropping on the window, or by starting FundaCAD with the file | built, consent on Preferences, Plugins |
 | Uninstall, switch on and off | built |
+| Get plugins, a list of published packages to install or update | built, Preferences, Plugins, Get plugins, see [The plugin list](#the-plugin-list) |
 | `geometry.wasm` (feature types, shape generators, exporters) | runs in the engine, world `fundacad:plugin` (`crates/fundacad-geom/wit/plugin.wit`) |
-| `logic.wasm` (commands, panels, tool cards, events) | not built yet. A package that ships one installs, and its row says the host is missing |
-| Declarative UI in `ui/*.json` | not built yet |
+| `logic.wasm` (commands, panels, tool cards, events) | runs in the app, world `fundacad:app@1` (`crates/fundacad-app/wit/app.wit`): commands, timers, notes, a settings section under the plugin's row, `tool.start` of a feature type the manifest declares and has a form for, a side panel per named surface (`panel.open`), `param.set` as one undo step, `shape.insert` of an engine generator's solid as one undo step, and `doc.read`, `param.get`, `selection.get`, `selection.placement` over the open document. dragging a panel node onto the view, body menu rows on its own shapes and dragging those shapes to a new face. the view's pointer while its own tool runs, with points, lines and labels it asks the view to draw. Tool cards are not hosted yet |
+| Declarative UI | the node schema is read and checked (`src/plugins/ui_tree`), the host draws trees a logic component renders, and a `ui/<featureType>.json` feature form becomes that feature's rows in the inspector and its tool |
 | FundaCAD publisher key | not minted yet, so no package shows "Published by FundaCAD" |
 | Template repo, `cargo xtask pack` | not published yet, the steps below do the same by hand |
 
-Write geometry plugins today. Write logic against this spec, it will not run until the logic host lands.
+Write geometry plugins today. Logic runs for commands and settings, the rest of section 4 lands slice by slice.
 
 ## Package layout
 
@@ -24,7 +25,7 @@ A `.fplugin` is a zip. Name it `<Id>-<version>.fplugin`, for example `Acme.Knurl
 ```
 manifest.json          required
 geometry.wasm          optional, engine side component, world fundacad:plugin
-logic.wasm             optional, app side component, world fundacad:app (host not built yet)
+logic.wasm             optional, app side component, world fundacad:app
 ui/*.json              optional, declarative forms and panels
 locales/<lang>.json    UI strings, en required when there is UI
 icons/icon.svg         list and consent
@@ -74,7 +75,7 @@ Rules the installer enforces, any failure refuses the whole file:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `format` | yes | Package format, `1`. A higher number is refused. |
-| `hostApi` | yes | `major.minor` the plugin was built against. Refused when the major differs or the minor is newer than the host's (`1.0` now). |
+| `hostApi` | yes | `major.minor` the plugin was built against. Refused when the major differs or the minor is newer than the host's (`1.3` now: 1.3 added the view's `key` event and `issue`, `labelArgs` on a `label` or `help` and the `error` tone; 1.2 added `view.popup`, the view's `start`, `end`, `typed` and `dismiss` events and its `params`, `tool.edit` outside a view event, an overlay line's `width`, a point's `shape` and the axis tones, and the form's `waitsForHint`; 1.1 added `panel.open`, `panel.close`, `shape.insert`, `selection.placement`, the `chips` choice, a choice's `value`, the `summary` node, a choice's `caption`, `notify.with`, a node's `drag`, `menu.register`, `mover.register`, `shape.replace`, the `repeat` node, `view.register`, `view.claim`, `view.overlay` and `tool.edit`). |
 | `id` | yes | `Publisher.Name`. Each part starts with a letter, holds letters, digits and `-`, at most 31 characters. It is the install folder name, compared case blind. |
 | `name` | yes | One line. |
 | `version` | yes | Semver. |
@@ -118,16 +119,41 @@ Ask for the fewest. The consent lists each in plain words.
 
 | Plugin | Crate | Shows |
 | --- | --- | --- |
-| Print Toolbox | `plugins/FundaCAD.PrintToolbox/geometry-rs` | 8 feature types on picked faces and bodies |
+| Print Toolbox | `plugins/FundaCAD.PrintToolbox/geometry-rs`, `logic-rs`, `ui/` | 8 feature types on picked faces and bodies, their forms and the commands that start them |
 | Texture | `plugins/FundaCAD.Texture/geometry-rs` | a feature type and a mesh pass |
 | Screws | `plugins/FundaCAD.Screws/geometry-rs` | a shape generator with a catalogue |
 | Printing | `plugins/FundaCAD.Printing/geometry-rs` | an exporter |
 
 A feature of a type the plugin declares is stored in the document as `{ "type": "<featureType>", ... }` with its own fields. The engine calls the component with the feature, the solids it reads and the parameters, and the component returns the solid. A document whose plugin is missing keeps the feature and reports `unknown feature type`.
 
-## Logic component (host not built yet)
+## Logic component
 
-`logic.wasm`, world `fundacad:app@1`, one instance while the plugin is on. Exports `activate(locale)`, `render(surface-id) -> node`, `on-event(event)`, `deactivate()`. It never draws: it returns a tree of nodes (`column`, `row`, `section`, `label`, `number`, `slider`, `choice`, `toggle`, `text`, `target`, `file`, `button`, `list`, `grid`, `image`, `progress`) and the host draws them with the app's own components. Calls into the host are checked against the grants, a call without its grant returns a refusal naming the grant. The full node, handle, call and event tables are in [plugins-v2.md, section 4](plugins-v2.md#4-host-api-for-wasm-plugins).
+`logic.wasm`, world `fundacad:app@1`, one instance while the plugin is on. Exports `activate(locale)`, `render(surface-id) -> node`, `on-event(event)`, `deactivate()`. It never draws: it returns a tree of nodes (`column`, `row`, `section`, `label`, `number`, `slider`, `choice`, `toggle`, `text`, `target`, `file`, `button`, `list`, `grid`, `image`, `progress`, `summary`) and the host draws them with the app's own components. Calls into the host are checked against the grants, a call without its grant returns a refusal naming the grant. The full node, handle, call and event tables are in [plugins-v2.md, section 4](plugins-v2.md#4-host-api-for-wasm-plugins).
+
+Each call runs under a 50 ms budget: past it the log warns, three overruns in a row unload the plugin, and a call ten budgets long is stopped. Memory is capped at 256 MB across all its memories, WASI has no files, network or environment, a plugin may not wait (`poll` and `pollable.block` trap, so a sleep unloads it), and a trap unloads the plugin. A plugin keeps at most 64 commands and 16 timers over its life, one call leaves at most 64 entries of each kind for the app with texts cut at 4 KB, and what it asks while rendering is dropped. `notify(key)` shows a note, `notify.with(key, args, tone)` fills each `{name}` in the key's text with that argument's value (data, never looked up, at most 8 arguments) and shows it as `info` or `error`. Settings are capped at 1 MB, written whole through a temporary file at most every 5 s and when the plugin stops, and a file that does not read is kept as `settings.json.bad`. The install record keeps SHA-256 digests of manifest.json and the logic file (a plain relative `.wasm` path), and the app refuses to run a package whose files no longer match. A compiled check runs before the consent dialog, so a component that does not load or imports what the host does not offer is refused.
+
+`view.register(featureType, hover)` (document.read, a type the manifest declares) hands the plugin the view while the tool of that type runs: each press, drag, release and, with `hover`, each move with no button reaches `on-event` as a `ui` event, surface `view`, action `down`, `drag`, `up` or `hover`, value `{ "phase", "at": [x, y] (view pixels), "ray": { "origin", "direction" }, "hit": { "point", "normal", "body" } or null, "shift", "alt", "camera": { "clip", "size", "eye", "target" }, "feature": { "id", "values" }, "params": { name: value } }`, `params` the document's parameter values a bound field evaluates against (left out of `hover`), where `clip` is the 16 numbers of the clip from world matrix, column major, and a point `p` lands at view pixel ((x/w + 1) / 2 * width, (1 - y/w) / 2 * height) of `clip * [p, 1]` with `size` [width, height], so a plugin hit tests its handles in pixels as the app does. The plugin also hears action `start` when its tool starts, or reopens a step, and `end` when it ends (value `{ "phase": "end", "feature": { "id" } }`), the moment to open and close a panel, and action `camera` (no `at`) when the view zoomed or turned since the last event, to redraw handles sized in pixels. `start` always comes before the first press. Every event but `end` carries `"issue"`, the running feature's build error in the engine's words or null, and the plugin hears action `issue` when a rebuild changed it, to say why in its panel. Delete or Backspace with no field focused, while no press is held, comes as action `key` with `"key": "delete"`; answered with `view.claim()` it was the plugin's, else the app deletes what is picked as usual. A view event runs under 8 ms, half a frame, with the same overrun rules as other calls. Only a `down` the plugin answers with `view.claim()` is its own: then its drags and its release come to it and the view neither orbits nor selects, otherwise the press is the view's. `tool.edit(values)` (document.write) gives the running feature these values, its id and type kept, from a view event or, while the tool runs, any other (a press in the plugin's panel), refused when none of its tools runs; during a drag the host sends the newest values to the engine at most every 60 ms and once more on release, while the plugin sees them at once. `view.popup(json)` (document.read) shows the app's value popup by a point, `{ "at": [x, y, z], "offset": [dx, dy] px, "fields": [{ "label": key, "unit", "value": text with a point, "kind": "length", "angle" or "count", "positive" }] (1 to 4), "focus": index or null, "problem": key or null }`, or closes it with none, the focus taken when the popup first shows, when `focus` changes or after a release; a value the host reads and checks comes back as action `typed` with `"field"` and `"number"`, and Esc or Cancel as action `dismiss`. And `view.overlay(json)` sets what the host draws over the model while the tool runs, in place of the last: `{ "points": [{ "at": [x, y, z], "radius": 1 to 32 px, "tone" }], "lines": [{ "points": [[x, y, z], ...], "dashed", "tone", "width": 0.5 to 8 px }], "labels": [{ "at", "text" }] }`, a point's `shape` `dot` or `square`, tone `normal`, `accent`, `dim`, `warn` or the axis colours `x`, `y`, `z`, at most 512 points, 128 lines of 2 to 256 points, 64 labels of 256 bytes and 256 KB, a key the host does not know refusing all of it. A label's text is a key into the package's locales or data.
+
+The tree `render` returns is JSON, the same schema as `ui/*.json`. Every node has `type` and a unique `id`, and may have `visible`, `enabled`, `label`, `visibleWhen` and `labelWhen`; a node type or key the host does not know refuses the whole tree. `number`, `slider`, `choice`, `toggle`, `text`, `target`, `file` and `button` need `label`. A condition is `{ "field", "is": [values], "not": [values] }`, or `{ "all": [conditions] }` or `{ "any": [conditions] }` on its own, at most 4 deep and 64 parts, `labelWhen` is a list of `{ "when": condition, "label": key }`, and field nodes take a `default`. Every text is a key into the package's `locales/<lang>.json`, then `en.json`; a text that is no key shows as written, so data the plugin holds (a printer's name, a count) needs none. A tree holds at most 2000 nodes, 24 levels and 1 MB. A `choice` has `style` `dropdown`, `segmented` or `chips` (a wrapping row, for long lists such as sizes), and may carry `caption: false`, which hides its label above it while a screen reader still reads it, and `value`, the choice the logic holds, which wins over the host's copy on every render so the logic can move it (a new family resets its size). A `summary` shows `rows` of `{ "label": key, "value": text }`, a spec read out line by line; each row counts as a node. A `button` with `drag: true`, or a `list` with it for each item, can be dragged onto the view: a ghost with `dragLabel` (data, at most 256 bytes, the button's text without one) or the item's text follows the pointer, and letting go sends a `ui` event with action `drop` and value `{ "placement": { "origin", "zAxis" } }` where it landed on a face or in a hole's rim, `null` off the model, plus `"item"` for a list.
+
+### Panels
+
+`panel.open("<surface>")` shows the side panel drawn from `render("<surface>")`, beside the inspector; any surface name of lowercase letters, digits, `-`, `_` and `.` up to 64 bytes, except `settings`. One panel is open at a time, a later open replaces it. The root's `label` is the panel's title, the plugin's name without one. Open it from a command (a rail tool alias runs a command too), close it with `panel.close("<surface>")`, which closes only that surface. The host keeps the values of its fields as the settings section does, sends every change, press and select as a `ui` event, and a `ui` event with action `close` when the person closes it. The tree is rendered again after every event the plugin gets and after `invalidate("<surface>")`, otherwise the last one is drawn.
+
+### Shapes
+
+`shape.insert(generator, params, placement, label)` needs `document.write`. It runs `generator`, which must be one of the manifest's `shapeGenerators`, in the engine on the JSON object `params` (at most 64 KB) at `placement` (`{ "origin": [x, y, z], "zAxis": [x, y, z] }`, the origin along +Z without one), and inserts the solid as one `import` feature whose `generatedBy` is `{ plugin, generator, spec: params, placement }`, one undo step named after the `label` key. A call inserts at most 8 shapes. It returns a request id at once; the `reply` event with that id carries the new feature's id, or why there is none, `cancelled` when the person stopped it. The host says nothing on a failure, the logic tells the person (a `notify.with` in its own words).
+
+`shape.replace(feature, generator, params, placement, label)` needs `document.write` and works only on a feature one of the plugin's own `shape.insert` calls made. It runs the generator again and swaps that feature's solid for the new one at `placement`, keeping its id and name, as one undo step named by the `label` key with `{name}` the feature's name; the reply is as `shape.insert`'s. `mover.register()`, also behind `document.write`, lets the person drag those bodies across the view: letting go sends a `ui` event with surface `""`, action `move` and value `{ "feature": id, "placement": where it landed or null }`, which the logic answers with a `shape.replace`.
+
+### Body menu rows
+
+`menu.register(id, label)` needs `document.read`. It offers a row, the `label` key, in the context menu of every body one of the plugin's `shape.insert` calls made (its `import` feature's `generatedBy.plugin` is the plugin). Choosing it sends a `ui` event with surface `""`, node `id`, action `menu` and value the feature's id as JSON; the logic reads the rest with `doc.read`. `id` is lowercase letters, digits, `.` and `-`, at most 64 bytes, and a call registers at most 8 rows.
+
+### Feature forms
+
+`ui/<featureType>.json`, for a type in `featureTypes`, is the form of that feature, read when the package is found, whether or not it is on, so a document keeps showing its values. The root's `label` is the tool's name. Each `number`, `choice`, `toggle`, `file` and `target` is a row, `visibleWhen` says when it applies (against the feature's values with the form's defaults in place of what it leaves out), and `labelWhen` renames it. A field's `default` is what the tool starts with and what a number means while the feature leaves it out. A `number` takes `min`, `max`, `positive` (only above zero), and a `count` with `step` 1 takes whole numbers. A `target` picks `faces`, `bodies` or `edges` and says `empty` for what no pick means; with both a faces and a bodies target, picked faces must be on one body and the first body picked is taken whole when no face is. A `target` with `min` 0 may stay empty, so it never holds the feature back, and a `bodies` target with `max` above 1 takes every body picked as a list (not beside a `faces` target); a `hint` says what to pick while the target is empty. A `file` takes `filter` extensions and the `filterName` the dialog shows. The root may carry a `form` object: `glyph`, an icon the app ships (`toolbox/teardrop`, `<type>/<type>` without one), `addAtOnce`, true to add the feature as soon as what is picked fills it and then edit it in place, and `fromView`, `{"<choice field>": "buildDirection"}` to start that choice on the Overhang card's build direction (one of `+Z -Z +X -X +Y -Y`), `reopens`, true to let History's Edit and a double click reopen a saved step in the tool while the package's logic holds the view for the type (`view-register`), and `waitsFor`, a `repeat` field whose list being empty marks the step as waiting for its first item, so the running tool's step shows no build error, and `waitsForHint`, a key of the package's locales that OK says, refusing, while that list is empty. OK also refuses while a `positive` row of a `repeat` holds 0 or less. An unknown key there refuses the form. `tool.start("<featureType>")` starts it on what is picked. A form for a type the app builds itself is ignored. A `repeat` (`field`, `key`, `children`) gives each item of the list in `field` its own rows: its children are `number` or `slider` rows with plain fields, and the child `sx` of the item whose `key` value is `n3` is the row `<field>.n3.sx`, checked by the child's rules. A child's label fills `{<key>}` with the item's key and each of its `labelArgs` (`{"axis": "X"}`, data, at most 8), items without a plain key get no rows, and a repeat holds no other repeat. Only feature forms read it. `plugins/FundaCAD.Texture/ui/texture.json` is a full example.
+
 
 ## Digest
 
@@ -182,12 +208,28 @@ For development, `FUNDACAD_PLUGIN_DIR=<folder holding your unpacked plugin folde
 | `<config>/plugins/<Id>/` | the unpacked package, plus `installed.json` (id, version, digest, signer, consented grants and hosts, time, source file name) |
 | `<config>/plugins/.staging-*` | a package read and waiting for consent, deleted on Cancel and at the next start |
 | `<config>/plugins/disabled_ids.json` | ids switched off, read by the engine |
+| `<config>/plugin-index.json` | the last plugin list fetched, shown when offline |
+| `<config>/plugin-downloads/` | the last package downloaded from the list, before its consent |
 
 `<config>` is FundaCAD's settings folder (`FUNDA_CONFIG_DIR` overrides it, a `FUNDA_SHOT` run without it gets a throwaway folder in the temp dir). Remove on the plugin's row deletes its folder. Switching it off keeps it installed.
+
+## The plugin list
+
+Preferences, Plugins, Get plugins reads a list of packages, fetched only when the tab opens or Refresh is pressed. Its address is the `pluginIndexUrl` setting, editable on the same tab, and defaults to `fundacad-2-plugins.json` on the `v2-experimental` release of Paraxdev/FundaCAD. A web address or a local file both work, so a fork can publish its own, and a package `url` that is a relative path is read beside a local list.
+
+```json
+{"schema": 1, "generated": "2026-12-04T00:00:00Z", "plugins": [
+  {"id": "FundaCAD.Screws", "name": "Screws", "version": "1.0.0", "summary": "...", "author": "...",
+   "hostApi": "1.3", "file": "screws.fplugin", "url": "https://.../screws.fplugin",
+   "sha256": "<hex>", "size": 123, "intents": ["document.read"], "icon": null}
+]}
+```
+
+Unknown fields are ignored and an entry that does not read (bad id, no version, a `sha256` that is not 64 hex digits, no size) is skipped. A card offers Install, Update when the list has a newer version than the one installed, Installed, or Incompatible when its `hostApi` is another major or a newer minor than this FundaCAD offers. `intents` are grant names, shown in the consent's words. A download larger or different from `size` and `sha256` is refused, then the file goes through the same reading and consent as an opened one: the list never installs anything by itself.
 
 ## Checklist for an agent
 
 1. Pick an id `Publisher.Name` and the fewest grants.
 2. Write the geometry crate against `plugin.wit`, test it with the engine's wasm host as the examples do.
-3. Write `manifest.json` with `format` 1, `hostApi` "1.0", every feature type the component builds, `geometryWasm`.
+3. Write `manifest.json` with `format` 1, `hostApi` "1.1" (or "1.0" when it calls nothing 1.1 added), every feature type the component builds, `geometryWasm`.
 4. Pack, then open the file in FundaCAD, accept, and use the feature. No warnings in the log, the row shows no problem line.

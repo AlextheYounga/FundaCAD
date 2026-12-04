@@ -1,5 +1,5 @@
 //! FundaCAD 1's Rendering mode (renderPrefs.ts): one choice over its two stored flags, performanceMode and
-//! potatoMode, so a person never sets both. Nothing in FundaCAD 2's renderer reads them yet.
+//! potatoMode, so a person never sets both. The viewport reads it each frame, viewport/power.rs.
 
 use gpui::App;
 
@@ -54,6 +54,9 @@ pub fn current() -> RenderMode {
 pub fn set(mode: RenderMode, cx: &mut App) {
     for (key, on) in writes(mode) {
         settings::write(key, &on);
+    }
+    if cx.has_global::<crate::theme::ThemeState>() {
+        crate::theme::update(cx, |s, _| s.glass = mode != RenderMode::Potato);
     }
     cx.refresh_windows();
 }

@@ -23,8 +23,11 @@ mod demo;
 pub mod device;
 mod display;
 mod drag;
+mod drag_chip;
 pub(crate) mod dwell;
+mod edge_band;
 mod edges;
+mod face_follow;
 mod face_sets;
 pub mod fps;
 #[cfg(test)]
@@ -34,7 +37,10 @@ mod gesture;
 mod gizmo;
 mod gizmo_revolve;
 mod move_preview;
+mod pin;
+#[cfg(test)]
 pub use gizmo::feel::move_step;
+#[cfg(test)]
 pub use gizmo::parts::snap_scale_factor;
 pub use gizmo::typed::Typed;
 mod bvh;
@@ -47,6 +53,7 @@ pub mod light_gizmo;
 pub mod lights;
 pub mod look;
 pub mod material;
+pub mod material_drop;
 pub mod mesh;
 pub mod mirror;
 pub mod motion;
@@ -60,10 +67,12 @@ mod pick_scope;
 pub mod placing;
 pub mod plugin_view;
 mod popup_spot;
+pub mod power;
 mod profile_walk;
 mod profiles;
 mod push_faces;
 mod radial_drag;
+mod reach;
 pub mod refimages;
 mod renderer;
 mod resolve;
@@ -97,6 +106,10 @@ mod sketch_project;
 mod sketch_start;
 mod sketch_text;
 mod sketching;
+mod stream;
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod stream_tests;
 pub mod stress_overlay;
 pub mod studio;
 mod studio_env;
@@ -154,6 +167,9 @@ pub use refimages::Calibrating;
 pub use renderer::Picture;
 use renderer::{Overlay, Renderer};
 use scene::Scene;
+
+/// A UI thread step over this is logged, the stream's frame target.
+const SLOW_MS: u128 = 50;
 pub use session::ToolRun;
 pub(crate) use undo::UndoStack;
 pub use view_step::StepDir;
@@ -195,9 +211,21 @@ struct Push {
     before: Doc,
     /// Drags of the same face under the same driver merge into one undo step.
     key: String,
+    /// The press-pull of the same face, which the chip can flip the drag to.
+    alt: Option<Grip>,
+    /// The feature the grip edits and the one that owns its faces in the mesh, a later fillet for a trimmed cap.
+    faces: (String, String),
 }
 
 impl Push {
+    /// Whose faces in the mesh ride with the grip, which may since have flipped to its press-pull.
+    fn mesh_owner(&self) -> &str {
+        match self.grip.feature == self.faces.0 {
+            true => &self.faces.1,
+            false => &self.grip.feature,
+        }
+    }
+
     fn target_plane(&self) -> f32 {
         self.plane_at(self.value)
     }
@@ -222,6 +250,7 @@ pub struct Viewport {
     hooks: Vec<std::rc::Rc<dyn plugin_view::ViewHook>>,
     motion: motion::Motion,
     hover_fade: motion::Fade<(usize, u32, bool)>,
+    lowered: power::Lowered,
     select_fade: motion::Ramp,
     scene: Scene,
     radius: f32,
@@ -240,8 +269,15 @@ pub struct Viewport {
     session: Option<Session>,
     cube_pick: Option<view_override::CubePick>,
     hover: Option<(Hit, Result<Grip, String>)>,
+    /// Where the pointer last moved over the view with no button held, None once it left or pressed.
+    pointer: Option<Point<Pixels>>,
+    /// A new mesh landed, the next paint picks again under a resting pointer.
+    repick: bool,
+    material_aim: Option<(usize, u32)>,
     push: Option<Push>,
     move_preview: Option<move_preview::MovePreview>,
+    reach: Option<reach::Reach>,
+    chip: Option<drag_chip::DragChip>,
     mask_revision: u64,
     /// Counts every change to the open document, and `opened` every document opened, so watchers skip a redraw.
     changes: u64,
@@ -266,6 +302,9 @@ pub struct Viewport {
     light_drag: Option<light_gizmo::LightDrag>,
     /// The latest mesh's bodies, hidden ones included.
     built: Vec<Arc<scene::Body>>,
+    faces: face_follow::FaceFollow,
+    stream: Option<stream::Stream>,
+    stream_token: u64,
     highlight: Option<(String, u32)>,
     sketch: Option<crate::sketch::Editor>,
     sketch_ui: sketching::Ui,
@@ -329,6 +368,7 @@ impl Viewport {
             hooks: Vec::new(),
             motion: Default::default(),
             hover_fade: Default::default(),
+            lowered: Default::default(),
             select_fade: Default::default(),
             scene: Scene::default(),
             radius: 1.0,
@@ -344,8 +384,13 @@ impl Viewport {
             session: None,
             cube_pick: None,
             hover: None,
+            pointer: None,
+            repick: false,
+            material_aim: None,
             push: None,
             move_preview: None,
+            reach: None,
+            chip: None,
             mask_revision: 0,
             changes: 0,
             scene_revision: 0,
@@ -364,6 +409,9 @@ impl Viewport {
             light: None,
             light_drag: None,
             built: Vec::new(),
+            faces: Default::default(),
+            stream: None,
+            stream_token: 0,
             highlight: None,
             sketch: None,
             sketch_ui: Default::default(),
@@ -428,6 +476,7 @@ impl Viewport {
         self.changes += 1;
         self.opened += 1;
         self.build_seen = build_wait::BuildSeen { opened: self.opened, ..Default::default() };
+        self.stream = None;
         self.issues.clear();
         self.undo = UndoStack::default();
         self.push = None;
@@ -444,6 +493,7 @@ impl Viewport {
         self.stress = Default::default();
         self.carry = Default::default();
         self.move_preview = None;
+        self.reach = None;
         self.message = None;
         self.rebuild_ms = None;
         self.fitted = false;
@@ -474,6 +524,8 @@ impl Viewport {
                 }));
                 if let Some(travel) = demo::travel() {
                     self._demo = Some(cx.spawn(async move |this, cx| demo::run(this, cx, travel).await));
+                } else if let Some(mode) = demo::measure_mode() {
+                    self._demo = Some(cx.spawn(async move |this, cx| demo::measure(this, cx, mode).await));
                 }
             }
         }
@@ -502,6 +554,10 @@ impl Viewport {
     /// A sketch or a tool is at work, which a version brought back would end without asking.
     pub fn busy(&self) -> bool {
         self.tool.is_some() || self.sketching()
+    }
+
+    pub fn forget_stage(&mut self) {
+        self.build_seen.stage = None;
     }
 
     pub fn build_seen(&self) -> &build_wait::BuildSeen {
@@ -566,6 +622,7 @@ impl Viewport {
             self.settle_tool(cx);
             self.gizmo_settle_copy(cx);
             self.blend_handle_settle(cx);
+            self.follow_edited_faces();
         }
         self.hover = None;
         self.show_built();
@@ -634,7 +691,9 @@ impl Viewport {
             self.message = Some(e);
         }
         self.changes += 1;
+        self.follow_edited_faces();
         self.push = None;
+        self.reach = None;
         self.hover = None;
         self.light = None;
         self.show_built();
@@ -692,6 +751,7 @@ impl Viewport {
 
     fn show(&mut self, bodies: &[Arc<scene::Body>]) {
         self.scene.set(bodies);
+        self.scene.warm_trees();
         self.scene_revision += 1;
         clip::set_content(&self.scene, self.stress_aabb());
         self.motion.new_content();
@@ -716,6 +776,14 @@ impl Viewport {
     }
 
     fn drain(&mut self, cx: &mut Context<Self>) {
+        let began = std::time::Instant::now();
+        self.drain_events(cx);
+        if began.elapsed().as_millis() >= SLOW_MS {
+            log::info!("slow drain {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    fn drain_events(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let events: Vec<Event> = session.events.try_iter().collect();
         let mut latest: Option<Arc<EngineMesh>> = None;
@@ -728,7 +796,9 @@ impl Viewport {
                 }
                 Event::Failed { message, feature_id, revision } => {
                     self.build_seen.failed = Some((revision, message.clone()));
+                    self.stream_drop(Some(revision));
                     self.move_preview = self.move_preview.take().and_then(|p| p.failed(revision));
+                    self.reach = self.reach.take().and_then(|mut r| r.failed(revision).then_some(r));
                     self.carry.landing = None;
                     self.blend_reply(revision, None, cx);
                     log::warn!("{message}");
@@ -748,32 +818,79 @@ impl Viewport {
                     let report = build_wait::BuildReport { phase, feature, meshed, mesh_total };
                     self.build_seen.report = Some((revision, report));
                 }
+                Event::Stage { label, pct } => self.build_seen.stage = Some((label, pct)),
+                Event::Partial { revision, bodies, .. } => self.stream_partial(revision, bodies, cx),
+                Event::Stopped { revision } => {
+                    log::info!("rebuild r{revision} stopped");
+                    self.build_seen.stopped = self.build_seen.stopped.max(revision);
+                    self.reach_stopped(revision);
+                    self.stream_drop(Some(revision));
+                }
             }
         }
-        if let Some(mesh) = latest {
-            log::info!("mesh {mesh}");
-            for i in &self.issues {
-                log::warn!("{}: {}", i.feature_id, i.message);
-            }
-            self.rebuild_ms = Some(mesh.timing.total.as_secs_f64() * 1000.0);
-            self.message = None;
-            self.hover = None;
-            self.built = mesh.bodies.clone();
-            self.carry.landing = None;
-            self.datums.mesh = Some(mesh.clone());
-            self.inspect.rebuilt();
-            let shown = std::time::Instant::now();
-            self.show_built();
-            if shown.elapsed().as_millis() >= 100 {
-                log::info!("scene built in {:.0} ms", shown.elapsed().as_secs_f64() * 1000.0);
-            }
-            self.retarget(mesh.revision);
-            self.move_preview = self.move_preview.take().and_then(|p| p.shown(mesh.revision));
-            self.blend_reply(mesh.revision, Some(&mesh.result), cx);
-            self.apply_projection_updates(&mesh.result, cx);
-            self.profiles_built(cx);
+        if let Some(mesh) = latest.filter(|m| !self.stream_hold(m, cx)) {
+            self.apply_mesh(mesh, cx);
         }
         cx.notify();
+    }
+
+    fn apply_mesh(&mut self, mesh: Arc<EngineMesh>, cx: &mut Context<Self>) {
+        log::info!("mesh {mesh}");
+        for i in &self.issues {
+            log::warn!("{}: {}", i.feature_id, i.message);
+        }
+        self.rebuild_ms = Some(mesh.timing.total.as_secs_f64() * 1000.0);
+        self.message = None;
+        self.hover = None;
+        self.follow_edited_faces();
+        self.built = mesh.bodies.clone();
+        self.faces.builds += 1;
+        let failed = self.issues.iter().any(|i| !i.warning && !i.note);
+        let lost = self.follow_faces(mesh.bodies.is_empty() || failed);
+        // A rolled back timeline hides later faces on purpose, so it says nothing.
+        if lost > 0 && !self.doc().is_some_and(|d| d.contains_key("rollback")) {
+            crate::overlay::toast(cx, crate::overlay::Toast::warning(tr!("rebuild.faceMaterialsLost", n = lost)));
+        }
+        self.carry.landing = None;
+        self.datums.mesh = Some(mesh.clone());
+        self.inspect.rebuilt();
+        let shown = std::time::Instant::now();
+        self.show_built();
+        if shown.elapsed().as_millis() >= 100 {
+            log::info!("scene built in {:.0} ms", shown.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.retarget(mesh.revision);
+        self.reach_shown(mesh.revision);
+        self.move_preview = self.move_preview.take().and_then(|p| p.shown(mesh.revision));
+        self.blend_reply(mesh.revision, Some(&mesh.result), cx);
+        self.apply_projection_updates(&mesh.result, cx);
+        self.profiles_built(cx);
+        self.repick = true;
+        cx.notify();
+    }
+
+    /// Picks again where the pointer rests once a new mesh shows, so the hover stays lit through a rebuild.
+    fn hover_again(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.pointer.is_none() || !self.bounds.contains(&at) || self.motion.locked() {
+            return;
+        }
+        let busy = self.nav.is_some() || self.push.is_some() || self.picking.pressed.is_some();
+        if busy || self.picking.area.is_some() || self.blend_held() {
+            return;
+        }
+        self.hover_all(at, self.picking.mirror_keep, cx);
+    }
+
+    fn hover_all(&mut self, at: Point<Pixels>, keep: bool, cx: &mut Context<Self>) {
+        if self.stress_hover(at, cx) {
+            return;
+        }
+        self.hover_at(at, cx);
+        self.mirror_hover(at, keep, cx);
+        self.note_dwell(self.hover.as_ref().map(|(h, _)| h.body), cx);
+        self.hover_edge_at(at, cx);
+        self.hover_area_at(at, cx);
+        self.blend_hover_at(at, cx);
     }
 
     /// Finds the pushed cap in the mesh of `revision` and remasks it.
@@ -796,7 +913,7 @@ impl Viewport {
                 let plane = drag::face_plane(body, hit.face, p.axis)?;
                 return Some((bi, plane, drag::face_mask(body, hit.face, p.axis, plane, tol * 0.1)));
             }
-            let (plane, mask) = drag::cap(body, &p.grip.feature, p.axis, expected, p.grip.mirror, tol)?;
+            let (plane, mask) = drag::cap(body, p.mesh_owner(), p.axis, expected, p.grip.mirror, tol)?;
             Some((bi, plane, mask))
         });
         p.lost = found.is_none();
@@ -818,8 +935,10 @@ impl Viewport {
         let (datums, datum_planes, datums_on_top) =
             if self.display.shows(OverlayKind::Origin) { self.datum_triangles() } else { Default::default() };
         let (grid, triad) = self.ground(accent);
-        let stretch =
-            self.push.as_ref().filter(|p| !p.lost).map(|p| (p.mask_body, p.axis * (p.target_plane() - p.mesh_plane)));
+        let stretch = match &self.push {
+            Some(p) => (!p.lost).then(|| (p.mask_body, p.axis * (p.target_plane() - p.mesh_plane))),
+            None => self.reach.as_ref().and_then(reach::Reach::stretch),
+        };
         Overlay {
             hover,
             stretch,
@@ -835,6 +954,8 @@ impl Viewport {
             look: look::Look::of(&self.display),
             edges: self.display.shows(OverlayKind::Edges),
             edges_pickable: self.arm().is_some_and(|a| a.kind == crate::selection::PickKind::Edge),
+            thin_edges: 0.0,
+            aliased: false,
             grid: grid.filter(|_| self.sketch.is_none()),
             sketch_grid: self.sketch_grid(),
             triad,
@@ -845,12 +966,32 @@ impl Viewport {
             stress: self.stress_draw(),
             accent,
             materials: self.body_finishes().iter().map(|f| material::gpu(f.as_ref())).collect(),
+            face_materials: self
+                .face_finishes()
+                .iter()
+                .map(|faces| faces.iter().map(|(face, f)| (*face, material::gpu(Some(f)))).collect())
+                .collect(),
             flags: self.scene.bodies.iter().map(|b| lights::flags_of(self.doc(), &b.source.id)).collect(),
             lights: lights::lights(self.doc()).into_iter().filter(|l| l.visible).collect(),
         }
     }
 
+    /// Lowers the frame's look for the rendering mode; captures go through `overlay` alone and keep full quality.
+    fn power_overlay(&self, overlay: &mut Overlay) -> power::Power {
+        let power = power::of(crate::prefs::render_mode::current());
+        let moving = self.motion.moving() || self.nav.is_some();
+        let w = if moving { 1.0 } else { self.lowered.weight() };
+        overlay.look = power.look_lowered(overlay.look, w);
+        // A tool asking for edges keeps them wide enough to aim at.
+        overlay.thin_edges = if overlay.edges_pickable { 0.0 } else { power.thin_weight(w) };
+        overlay.aliased = !power.msaa;
+        power
+    }
+
     fn hover_key(&self) -> Option<(usize, u32, bool)> {
+        if let Some((body, face)) = self.material_aim {
+            return Some((body, face, false));
+        }
         match (&self.push, &self.hover) {
             (Some(_), _) => None,
             (None, Some((hit, grip))) => self.lit_under(hit, grip.is_ok()),
@@ -908,7 +1049,10 @@ impl Viewport {
         self.hover_fade.set(self.hover_key(), reduce);
         let selecting = self.select_fade.step(self.picking.revision, reduce, now);
         let tracing = self.trace_update();
-        self.hover_fade.step(now) | moving | selecting | self.stress.playing() | tracing
+        let lowers = power::of(crate::prefs::render_mode::current()).lowers_moving();
+        let still_moving = self.motion.moving() || self.nav.is_some();
+        let returning = self.lowered.step(still_moving, lowers && !reduce, now);
+        self.hover_fade.step(now) | moving | selecting | self.stress.playing() | tracing | returning
     }
 
     fn trace_update(&mut self) -> bool {
@@ -937,6 +1081,7 @@ impl Viewport {
             ),
             scale,
             materials: self.body_finishes(),
+            faces: self.face_finishes(),
             flags: self.scene.bodies.iter().map(|b| lights::flags_of(self.doc(), &b.source.id)).collect(),
             lamps: lights::lamps(self.doc()),
         };
@@ -967,25 +1112,32 @@ impl Viewport {
         self.bounds = bounds;
         clip::set_view_height(bounds.size.height.as_f32());
         let had_backend = self.backend.clone();
-        let scale = window.scale_factor();
+        let mut overlay = self.overlay(accent);
+        let power = self.power_overlay(&mut overlay);
+        let scale = power.ratio(window.scale_factor());
         let size = size(
             DevicePixels((bounds.size.width.as_f32() * scale).round() as i32),
             DevicePixels((bounds.size.height.as_f32() * scale).round() as i32),
         );
-        let mut overlay = self.overlay(accent);
         overlay.sketches = self.profile_triangles(accent);
         overlay.sketches.extend(self.outline_triangles(accent, error));
         overlay.sketches.extend(self.mirror_face_mark(pick_line));
         if self.renderer().is_none() {
             return false;
         }
-        let mask = self.push.as_ref().filter(|p| !p.lost).map(|p| p.mask.as_slice());
+        let mask = match &self.push {
+            Some(p) => (!p.lost).then_some(p.mask.as_slice()),
+            None => self.reach.as_ref().filter(|r| !r.lost).map(|r| r.mask.as_slice()),
+        };
         let tint = if self.display.shows(OverlayKind::Highlight) { self.tint() } else { Vec::new() };
         let held = self.trace.frame_camera();
         let camera = held.as_ref().unwrap_or(&self.camera);
         let renderer = self.renderer.as_mut().expect("made above");
         renderer.set_background(self.background);
-        let panels = self.frosted.iter().map(|f| blur::Panel::new(f, bounds.origin, scale)).collect();
+        let panels = match power.frost {
+            true => self.frosted.iter().map(|f| blur::Panel::new(f, bounds.origin, scale)).collect(),
+            false => Vec::new(),
+        };
         renderer.set_frost(panels, scale);
         renderer.set_traced(self.trace.shown());
         let index = renderer.render(&self.scene, camera, &overlay, mask, &tint, size);
@@ -1035,7 +1187,8 @@ impl Viewport {
         let Some(s) = &self.session else { return Err(i18n::t("viewport.pushNeedsDocument")) };
         let body = &self.scene.bodies[hit.body];
         let flat = drag::flat(body, hit.face, hit.normal);
-        plastic::pick(&s.doc, body.owner(hit.face), &body.source.id, hit.normal, hit.point, flat)
+        let faces = plastic::Faces { id: &body.source.id, owners: &body.source.face_owners };
+        plastic::pick(&s.doc, body.owner(hit.face), faces, hit.normal, hit.point, flat)
     }
 
     fn press(&mut self, position: Point<Pixels>, single: bool, cx: &mut Context<Self>) {
@@ -1066,16 +1219,21 @@ impl Viewport {
         let body = &self.scene.bodies[hit.body];
         let axis = hit.normal;
         let tol = self.radius * 1e-4;
+        let owner = body.owner(hit.face).filter(|_| !grip.adds()).unwrap_or(&grip.feature).to_string();
         let found = match grip.adds() {
             true => drag::face_plane(body, hit.face, axis)
                 .map(|plane| (plane, drag::face_mask(body, hit.face, axis, plane, tol * 0.1))),
-            false => drag::cap(body, &grip.feature, axis, hit.point.dot(axis), grip.mirror, tol),
+            false => drag::cap(body, &owner, axis, hit.point.dot(axis), grip.mirror, tol),
         };
         let Some((plane, mask)) = found else { return false };
         let Some(before) = self.session.as_ref().map(|s| s.doc.clone()) else { return false };
         // Adding 0.0 turns -0.0 into 0.0, so a face hit from the other side keys the same.
         let r = |v: f32| (v * 100.0).round() / 100.0 + 0.0;
         let key = format!("{} {} {} {}", grip.label(), r(axis.x), r(axis.y), r(axis.z));
+        let alt = (!grip.adds() && grip.press_pull.is_none() && drag::flat(body, hit.face, axis))
+            .then(|| plastic::press_pull(&before, &body.source.id, axis, hit.point).ok())
+            .flatten();
+        let grip_feature = grip.feature.clone();
         self.push = Some(Push {
             value: grip.start,
             body: body.source.id.clone(),
@@ -1092,6 +1250,8 @@ impl Viewport {
             released: false,
             before,
             key,
+            alt,
+            faces: (grip_feature, owner),
         });
         self.mask_revision += 1;
         true
@@ -1125,6 +1285,13 @@ impl Viewport {
         cx.notify();
     }
 
+    /// A release ends any drag, so its last edit should not wait behind a stale rebuild.
+    fn hurry_build(&self) {
+        if let Some(s) = &self.session {
+            s.client.hurry();
+        }
+    }
+
     fn release(&mut self, cx: &mut Context<Self>) {
         self.area_end(cx);
         if let Some((at, mods)) = self.picking.pressed.take() {
@@ -1139,17 +1306,35 @@ impl Viewport {
         self.blend_release(cx);
         if let Some(p) = self.push.as_mut().filter(|p| !p.released) {
             p.released = true;
+            let mut run = None;
             if self.session.as_ref().is_some_and(|s| s.doc != p.before) {
+                let merged = self.undo.open_key() == Some(p.key.as_str());
                 self.undo.record(p.before.clone(), Some(p.key.clone()), None);
+                run = Some((
+                    merged,
+                    drag_chip::DragChip {
+                        key: p.key.clone(),
+                        before: p.before.clone(),
+                        first: p.grip.clone(),
+                        alt: p.alt.clone(),
+                        value: p.value,
+                        flipped: false,
+                        at: p.anchor + p.axis * p.grip.travel(p.value),
+                    },
+                ));
             }
             if p.settled() {
                 self.push = None;
+            }
+            if let Some((merged, chip)) = run {
+                self.chip_after_drag(merged, chip);
             }
         }
         cx.notify();
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.pointer = event.pressed_button.is_none().then_some(event.position);
         if event.pressed_button.is_some() {
             self.stop_dwell();
         }
@@ -1188,16 +1373,8 @@ impl Viewport {
             }
         } else if event.pressed_button.is_none() {
             self.picking.pressed = None;
-            if self.stress_hover(event.position, cx) {
-                return;
-            }
-            self.hover_at(event.position, cx);
             let keep = select::mods(&event.modifiers);
-            self.mirror_hover(event.position, keep.shift || keep.ctrl, cx);
-            self.note_dwell(self.hover.as_ref().map(|(h, _)| h.body), cx);
-            self.hover_edge_at(event.position, cx);
-            self.hover_area_at(event.position, cx);
-            self.blend_hover_at(event.position, cx);
+            self.hover_all(event.position, keep.shift || keep.ctrl, cx);
         }
     }
 
@@ -1305,6 +1482,7 @@ impl Render for Viewport {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseUpEvent, w, cx| {
+                    this.hurry_build();
                     if this.hook_pointer(plugin_view::Pointer::Up, e.position, cx) {
                         return;
                     }
@@ -1371,6 +1549,7 @@ impl Render for Viewport {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                    this.hurry_build();
                     this.hook_pointer(plugin_view::Pointer::Up, e.position, cx);
                     this.arrow_release(cx);
                     this.rim_release(cx);
@@ -1407,6 +1586,7 @@ impl Render for Viewport {
             }))
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 if !*over {
+                    this.pointer = None;
                     this.stress_left(cx);
                     this.blend_left(cx);
                 }
@@ -1424,6 +1604,10 @@ impl Render for Viewport {
             .on_drag_move(
                 cx.listener(|this, e: &DragMoveEvent<placing::Carried>, _, cx| this.drag_over(e.event.position, cx)),
             )
+            .on_drop(cx.listener(|this, c: &material_drop::MaterialCarried, _, cx| this.material_drop(c, cx)))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<material_drop::MaterialCarried>, _, cx| {
+                this.material_over(e.event.position, &e.event.modifiers, cx)
+            }))
             .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -1438,7 +1622,17 @@ impl Render for Viewport {
                         let reduce = cx.reduce_motion();
                         entity.update(cx, |this, cx| {
                             let began = std::time::Instant::now();
+                            if std::mem::take(&mut this.repick)
+                                && !dragging
+                                && window.is_window_active()
+                                && hitbox.is_hovered(window)
+                            {
+                                this.hover_again(window.mouse_position(), cx);
+                            }
                             this.ref_load(cx);
+                            if !dragging {
+                                this.material_aim_clear(cx);
+                            }
                             if this.tick(reduce) {
                                 let id = cx.entity_id();
                                 window.on_next_frame(move |_, cx| cx.notify(id));
@@ -1446,7 +1640,7 @@ impl Render for Viewport {
                             if this.paint(bounds, [accent, error, pick_line], window) {
                                 cx.notify();
                             }
-                            if this.renderer.as_ref().is_some_and(|r| r.env_pending()) {
+                            if this.renderer.as_ref().is_some_and(|r| r.env_pending() || r.uploading()) {
                                 let id = cx.entity_id();
                                 window.on_next_frame(move |_, cx| cx.notify(id));
                             }
@@ -1465,6 +1659,9 @@ impl Render for Viewport {
                             this.paint_area(bounds, picked, window);
                             this.paint_hooks(window);
                             this.motion.painted(began.elapsed());
+                            if began.elapsed().as_millis() >= SLOW_MS {
+                                log::info!("slow paint {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+                            }
                         });
                         if entity.read(cx).stress_drag_held() {
                             stress_overlay::capture_drag(entity.clone(), hitbox, window);
@@ -1477,6 +1674,7 @@ impl Render for Viewport {
             .children(pattern_popup)
             .children(text_popup)
             .children(project_chips)
+            .children(self.chip_layer(cx))
             .children(self.gizmo_layer(cx))
             .children(self.sketch_gizmo_layer(cx))
             .children(self.stress_layer())

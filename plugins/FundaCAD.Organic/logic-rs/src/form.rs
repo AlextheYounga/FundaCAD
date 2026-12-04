@@ -1,10 +1,6 @@
 //! nodeForm.ts: a node body's values and the edits the tool makes to them. Rows address a node by its id
 //! (`nodes.n3.sx`), never its place in the list, so a binding follows the node through a reorder or a delete.
 
-#[cfg(test)]
-#[path = "form_tests.rs"]
-mod tests;
-
 use std::collections::HashMap;
 
 use glam::DVec3;
@@ -265,7 +261,7 @@ pub fn euler_degrees(m: [[f64; 3]; 3]) -> [f64; 3] {
     [m[2][1].atan2(m[2][2]).to_degrees(), ry.to_degrees(), m[1][0].atan2(m[0][0]).to_degrees()]
 }
 
-fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut out = [[0.; 3]; 3];
     for (i, row) in out.iter_mut().enumerate() {
         for (j, v) in row.iter_mut().enumerate() {
@@ -276,7 +272,7 @@ fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 /// A turn of `rad` about the node's own axis `axis`, 0 to 2.
-fn own_turn(axis: usize, rad: f64) -> [[f64; 3]; 3] {
+pub fn own_turn(axis: usize, rad: f64) -> [[f64; 3]; 3] {
     let (s, c) = rad.sin_cos();
     match axis {
         0 => [[1., 0., 0.], [0., c, -s], [0., s, c]],
@@ -394,19 +390,15 @@ pub fn problem(f: &Map<String, Value>) -> Option<&'static str> {
     list.iter().any(flat).then_some("organic.error.radius")
 }
 
-/// The geometry's own words for a failed node body, in the reader's language when it is one this plugin knows.
-pub fn issue_text(message: &str) -> String {
+/// The key of the geometry's own words for a failed node body, when it is one this plugin knows.
+pub fn issue_key(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
-    let key = if m.contains("add at least one node") {
+    if m.contains("add at least one node") {
         Some("organic.error.noNodes")
     } else if m.contains("must be greater than 0") {
         Some("organic.error.radius")
     } else {
         None
-    };
-    match key {
-        Some(k) => crate::i18n::t(k),
-        None => crate::i18n::tr!("organic.error.engine", message = message),
     }
 }
 

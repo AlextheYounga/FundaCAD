@@ -1,0 +1,112 @@
+// The app side of a .fplugin: logic.wasm, one instance while the plugin is on (docs/fc2/plugins-v2.md section 4).
+package fundacad:app@1.0.0;
+
+interface types {
+    // A call outside the plugin's grants is refused with the grant it lacks, never a trap.
+    variant failure {
+        refused(string),
+        failed(string),
+    }
+
+    record ui-event {
+        surface: string,
+        node: string,
+        // change, press, select, reorder, or close when the person closes a panel.
+        action: string,
+        // The new value as JSON.
+        value: string,
+    }
+
+    record reply {
+        request: u64,
+        ok: bool,
+        body: string,
+    }
+
+    variant event {
+        command(string),
+        ui(ui-event),
+        timer(u64),
+        selection-changed,
+        document-changed,
+        reply(reply),
+        locale-changed(string),
+    }
+}
+
+interface host {
+    use types.{failure};
+
+    log: func(message: string);
+    // Asks the host to call render(surface) again.
+    invalidate: func(surface: string);
+    notify: func(message: string);
+    enum note-tone { info, error }
+    // Shows the `message` key with each {name} in its text replaced by that argument's value, which is data and is
+    // not looked up. At most 8 arguments.
+    notify-with: func(message: string, args: list<tuple<string, string>>, tone: note-tone);
+    command-register: func(id: string, label: string) -> result<_, failure>;
+    tool-start: func(feature-type: string) -> result<_, failure>;
+    // Shows the side panel drawn from render(surface), any surface but settings. One panel is open at a time.
+    panel-open: func(surface: string) -> result<_, failure>;
+    panel-close: func(surface: string);
+    // Plugin scoped, values are JSON.
+    settings-get: func(key: string) -> option<string>;
+    settings-set: func(key: string, value: string) -> result<_, failure>;
+    assets-read: func(name: string) -> result<list<u8>, failure>;
+    // document.read
+    doc-read: func() -> result<string, failure>;
+    param-get: func(name: string) -> result<string, failure>;
+    selection-get: func() -> result<string, failure>;
+    // Where a shape inserted on the selection stands, {"origin": [x, y, z], "zAxis": [x, y, z]}, none without a face
+    // or edge picked.
+    selection-placement: func() -> result<option<string>, failure>;
+    // Offers a row, the `label` key, in the context menu of a body one of this plugin's shape inserts made. Choosing
+    // it sends a ui event: surface "", node `id`, action menu, value the feature's id as JSON. At most 8 rows.
+    menu-register: func(id: string, label: string) -> result<_, failure>;
+    // document.write
+    param-set: func(name: string, value: string) -> result<_, failure>;
+    // Runs `generator`, one of the manifest's shapeGenerators, on the JSON object `params` at `placement`
+    // ({"origin": [x, y, z], "zAxis": [x, y, z]}, the origin along +Z without one), and inserts the solid as one
+    // import feature, one undo step named by the `label` key. The new feature's id, or why there is none, arrives
+    // as a reply event carrying the returned request id.
+    shape-insert: func(generator: string, params: string, placement: option<string>, label: string) -> result<u64, failure>;
+    // Lets a body one of this plugin's shape inserts made be dragged across the view. Letting go sends a ui event:
+    // surface "", node "", action move, value {"feature": id, "placement": where it landed, null off a face}.
+    mover-register: func() -> result<_, failure>;
+    // Runs `generator` again for `feature`, a shape this plugin inserted, and swaps its solid for the new one at
+    // `placement`, as one undo step named by the `label` key, whose {name} is the feature's name. Replied to as
+    // shape-insert is, the body the feature's id.
+    shape-replace: func(feature: string, generator: string, params: string, placement: string, label: string) -> result<u64, failure>;
+    timer-every: func(ms: u32) -> u64;
+    // document.read. While this plugin's tool for `feature-type`, one its manifest declares, runs, the view's pointer
+    // reaches it as ui events: surface "view", node "", action down, drag, up, or hover with `hover`, value
+    // {"phase", "at": [x, y] view pixels, "ray": {"origin", "direction"}, "hit": {"point", "normal", "body"} or null,
+    // "shift", "alt", "feature": {"id", "values"}}. Each runs under the view budget, 8 ms.
+    view-register: func(feature-type: string, hover: bool) -> result<_, failure>;
+    // In a down event: the press, its drags and its release are the plugin's, not the view's.
+    view-claim: func();
+    // The points, lines and labels the host draws over the view while the tool runs, JSON
+    // {"points": [{"at", "radius", "tone"}], "lines": [{"points", "dashed", "tone"}], "labels": [{"at", "text"}]},
+    // in place of the last.
+    view-overlay: func(overlay: string) -> result<_, failure>;
+    // document.write. In a view event: the running tool's feature takes these values, a JSON object, its id and
+    // type kept.
+    tool-edit: func(values: string) -> result<_, failure>;
+    // While the tool runs: the value popup by a point of the view, JSON {"at": [x, y, z], "offset": [dx, dy] pixels,
+    // "fields": [{"label": key, "unit", "value": text, "kind": length, angle or count, "positive"}], at most 4,
+    // "focus": index or null, "problem": key or null}, none to close it. A value typed in and taken comes back as a
+    // view event, action typed, value {"field", "number", ...}; closing it with Esc or Cancel as action dismiss.
+    view-popup: func(popup: option<string>) -> result<_, failure>;
+}
+
+world app {
+    use types.{event};
+    import host;
+
+    export activate: func(locale: string) -> result<_, string>;
+    // The UI tree of a surface as JSON, the schema of ui/*.json.
+    export render: func(surface: string) -> string;
+    export on-event: func(e: event);
+    export deactivate: func();
+}
