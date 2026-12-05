@@ -189,6 +189,24 @@ fn the_body_uniforms_match_the_shader_field_for_field() {
 }
 
 #[test]
+fn body_uniforms_are_packed_into_their_aligned_buffer_slots() {
+    let size = std::mem::size_of::<BodyUniforms>();
+    let stride = size.next_multiple_of(256);
+    let mut bytes = vec![0; stride * 2];
+    let mut first = BodyUniforms::zeroed();
+    first.offset = [1.0, 2.0, 3.0, 4.0];
+    let mut second = BodyUniforms::zeroed();
+    second.offset = [5.0, 6.0, 7.0, 8.0];
+
+    pack_body_uniform(&mut bytes, stride, 0, &first);
+    pack_body_uniform(&mut bytes, stride, 1, &second);
+
+    assert_eq!(&bytes[..size], bytemuck::bytes_of(&first));
+    assert_eq!(&bytes[stride..stride + size], bytemuck::bytes_of(&second));
+    assert!(bytes[size..stride].iter().all(|b| *b == 0));
+}
+
+#[test]
 fn the_overlay_reads_casters_and_unseen_bodies_from_the_flags() {
     use crate::viewport::lights::Flags;
     let o = Overlay {
