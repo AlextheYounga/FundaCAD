@@ -5,7 +5,7 @@ use crate::viewport::camera::Camera as ViewCamera;
 use crate::viewport::lights::Flags;
 use crate::viewport::material::Finish;
 use crate::viewport::scene::Body;
-use fundacad_tracer::{Bloom, BodyDesc, Camera, Group, LightDesc, Lights, Look, Mesh, Ortho, PageMaterial};
+use fundacad_tracer::{Bloom, BodyDesc, Camera, Group, Lens, LightDesc, Lights, Look, Mesh, Ortho, PageMaterial};
 
 /// FundaCAD 1's render.ts BASE_COLOR and FINISH, the plain body's material.
 pub const BODY_COLOR: u32 = 0x9aa7b4;
@@ -170,6 +170,19 @@ pub fn camera_of(cam: &ViewCamera, aspect: f32) -> Camera {
     }
 }
 
+/// pathtrace/camera.ts lensFor: a thin lens focused at the orbit target, sized so the traced blur matches the
+/// Realtime bokeh's, None with no blur or on a straight-on view, which has no lens.
+pub fn lens_of(cam: &ViewCamera, aspect: f32, f_stop: f32, focus_blur: f32) -> Option<Lens> {
+    let focus = cam.distance;
+    if cam.ortho_now() || focus_blur <= 0.0 || focus <= 0.0 || f_stop <= 0.0 {
+        return None;
+    }
+    let half_width = (crate::viewport::camera::fov_y() / 2.0).tan() * aspect;
+    let slope = 0.4 * (0.006 / f_stop) * 2.0 * focus * focus * half_width;
+    let cap = 3.0 * 0.4 * 0.012 * focus_blur * 2.0 * focus * half_width;
+    Some(Lens { focus_distance: focus, aperture_radius: slope.min(cap) })
+}
+
 const START: f32 = 0.8 - 0.04;
 const DESATURATION: f32 = 0.15;
 
@@ -225,6 +238,11 @@ pub fn look_of(
     }
 }
 
+/// `look` with the Experimental bounces and firefly clamp, as FundaCAD 1's traceLook.
+pub fn traced_look(look: Look, limits: &super::limits::Limits) -> Look {
+    Look { bounces: limits.bounces, firefly: limits.firefly, ..look }
+}
+
 pub const DEFAULT_BLOOM: f32 = 0.4;
 
 /// FundaCAD 1's tracePost.ts: the bloom at `amount`, None when it would show nothing. renderPrefs.ts bloomWanted
@@ -254,8 +272,24 @@ fn settings(amount: f32, background: [f32; 3], width: u32, height: u32) -> Optio
     })
 }
 
-pub fn environment_of(room: rooms::Room) -> fundacad_tracer::Environment {
-    rooms::environment(room)
+/// The largest finite half float, what a bright sun texel is held to so the tracer's tables stay finite.
+pub const MAX_HALF: f32 = 65504.0;
+
+/// The room, or the imported panorama that lights in its place.
+pub type Lighting = (rooms::Room, Option<crate::viewport::panorama::PanoLook>);
+
+pub fn environment_of((room, pano): Lighting) -> fundacad_tracer::Environment {
+    use crate::viewport::panorama;
+    use fundacad_tracer::env::{self, Environment, Up};
+    let Some((look, held)) = pano.and_then(|p| Some((p, panorama::held(p.id)?))) else {
+        return rooms::environment(room);
+    };
+    let p = &held.full;
+    let key = format!("pano|{:016x}|{}|{}", look.id, look.turn, look.exposure);
+    Environment::from_rgb(&key, p.width, p.height, Up::Z, |col, row| {
+        let d = env::direction(Up::Z, (col as f32 + 0.5) / p.width as f32, (row as f32 + 0.5) / p.height as f32);
+        panorama::radiance(p, look, d.into()).map(|c| c.min(MAX_HALF))
+    })
 }
 
 /// Bands are whole rows, so a coarse grid that takes in the last row and column finds them.

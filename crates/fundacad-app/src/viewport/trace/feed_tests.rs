@@ -188,3 +188,27 @@ fn a_body_without_face_ids_numbers_its_faces_by_triangle() {
     let m = mesh_of(&b, &[(1, Finish::plain(0xff0000))]);
     assert_eq!(m.groups, vec![Group { start: 0, count: 3, slot: 0 }, Group { start: 3, count: 3, slot: 1 }]);
 }
+
+#[test]
+fn the_lens_focuses_on_the_target_and_only_with_blur_on_a_perspective_view() {
+    let cam = crate::viewport::camera::Camera::default();
+    assert!(lens_of(&cam, 1.5, 4.0, 0.0).is_none());
+    let lens = lens_of(&cam, 1.5, 4.0, 0.5).unwrap();
+    assert_eq!(lens.focus_distance, cam.distance);
+    assert!(lens.aperture_radius > 0.0);
+    let wide = lens_of(&cam, 1.5, 1.4, 1.0).unwrap();
+    assert!(wide.aperture_radius >= lens.aperture_radius);
+}
+
+#[test]
+fn a_bright_sun_in_a_panorama_stays_a_finite_half_float() {
+    use crate::viewport::panorama::{hold, Pano, PanoLook};
+    let id = 0x5a11_0000_0000_0002;
+    let mut rgb = vec![[1.0f32; 3]; 8 * 4];
+    rgb[5] = [2.0e5, 1.0e5, 7.0e4];
+    hold(id, Pano { width: 8, height: 4, rgb });
+    let look = PanoLook { id, turn: 0.0, exposure: 4.0 };
+    let env = environment_of((crate::viewport::trace::rooms::Room::Studio, Some(look)));
+    assert!(env.rgba.iter().all(|h| h & 0x7c00 != 0x7c00), "no inf or NaN");
+    assert!(env.rgba.iter().any(|h| *h == 0x7bff), "the sun is held at the largest half");
+}

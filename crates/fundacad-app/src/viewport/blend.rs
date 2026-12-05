@@ -368,7 +368,8 @@ impl Viewport {
 
     /// The edges a handle shows for while nothing is dragged: the picked ones only, as FC1 edgeNudge.
     pub(super) fn blend_target(&self) -> Option<Target> {
-        if self.tool.is_some() || self.sketch.is_some() || self.push.is_some() || self.blend.is_some() {
+        let busy = self.tool.is_some() || self.sketch.is_some() || self.push.is_some() || self.blend.is_some();
+        if busy || !crate::prefs::direct_edit::edge_drag() {
             return None;
         }
         let picked: Vec<&Pick> =
@@ -976,6 +977,11 @@ impl Viewport {
         self.blend.as_ref().is_some_and(|b| b.live() && b.typing.is_some())
     }
 
+    /// The feature the blend makes or edits, until it is let go.
+    pub(super) fn blend_editing(&self) -> Option<&str> {
+        self.blend.as_ref().filter(|b| !b.released).map(|b| b.id.as_str())
+    }
+
     pub(super) fn blend_open(&self) -> bool {
         self.blend.as_ref().is_some_and(|b| b.open)
     }
@@ -1079,9 +1085,7 @@ impl Viewport {
         }
         if let Some(b) = self.blend.as_ref().filter(|b| b.grab.is_some() && !b.neutral()) {
             let ghost = b.edit.as_ref().map(|e| e.ghost.as_slice()).unwrap_or_default();
-            // A refused size holds the last one that built on screen, the band shows the one the hand asks for.
-            let color = if refused { Some(cut) } else { self.engine_behind().then_some(hot) };
-            if let Some(color) = color {
+            if let Some(color) = super::edge_band::band_colour(refused, self.engine_behind(), hot) {
                 self.paint_band(b.lines.iter().chain(ghost), b.value(), bounds, color, window);
             }
         }

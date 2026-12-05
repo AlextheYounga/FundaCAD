@@ -30,6 +30,8 @@ mod edge_band;
 mod edge_drag;
 mod edge_sharp;
 mod edges;
+pub mod env_library;
+mod environment;
 mod face_follow;
 mod face_sets;
 pub mod fps;
@@ -52,6 +54,7 @@ mod highlight;
 pub mod inertia;
 pub mod inspecting;
 mod issues;
+pub mod key_aim;
 pub mod light_gizmo;
 pub mod lights;
 pub mod look;
@@ -64,6 +67,7 @@ pub mod navigate;
 mod origin_tiles;
 mod over_trace;
 pub mod paint;
+pub mod panorama;
 mod pick;
 mod pick_color;
 mod pick_scope;
@@ -77,6 +81,7 @@ mod push_faces;
 mod radial_drag;
 mod reach;
 pub mod refimages;
+mod refract;
 mod renderer;
 mod resolve;
 mod round_face;
@@ -303,6 +308,7 @@ pub struct Viewport {
     /// The selected scene light, and the drag that moves it.
     light: Option<String>,
     light_drag: Option<light_gizmo::LightDrag>,
+    key_aim: Option<key_aim::KeyAim>,
     /// The latest mesh's bodies, hidden ones included.
     built: Vec<Arc<scene::Body>>,
     faces: face_follow::FaceFollow,
@@ -318,6 +324,7 @@ pub struct Viewport {
     profiles: profiles::Profiles,
     datums: datums::Datums,
     ref_images_state: refimages::RefImages,
+    env_state: environment::EnvState,
     stress: stress_overlay::StressView,
     picking: select::Picking,
     dwell: dwell::Dwell,
@@ -411,6 +418,7 @@ impl Viewport {
             fps_drew: None,
             light: None,
             light_drag: None,
+            key_aim: None,
             built: Vec::new(),
             faces: Default::default(),
             stream: None,
@@ -424,6 +432,7 @@ impl Viewport {
             profiles: Default::default(),
             datums: Default::default(),
             ref_images_state: Default::default(),
+            env_state: Default::default(),
             stress: Default::default(),
             picking: Default::default(),
             dwell: Default::default(),
@@ -492,7 +501,9 @@ impl Viewport {
         self.picking = Default::default();
         self.light = None;
         self.light_drag = None;
+        self.key_aim = None;
         self.ref_images_state = Default::default();
+        self.env_state = Default::default();
         self.stress = Default::default();
         self.carry = Default::default();
         self.move_preview = None;
@@ -719,6 +730,11 @@ impl Viewport {
         )
     }
 
+    /// A text field in the view owns the keys.
+    fn typing(&self) -> bool {
+        self.sketch_typing() || self.blend_typing() || self.text_form_open()
+    }
+
     /// FundaCAD 1's prompt banner: what the armed tool or the face under the pointer wants next.
     pub fn prompt(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -728,7 +744,8 @@ impl Viewport {
                 parts.push(i18n::t("viewport.status.pressPull"))
             }
             (None, Some((_, Ok(g)))) => parts.push(tr!("viewport.status.push", grip = g.label(), mm = g.start)),
-            (None, Some((_, Err(why)))) => parts.push(why.clone()),
+            (None, Some((_, Err(why)))) if !why.is_empty() => parts.push(why.clone()),
+            (None, Some((_, Err(_)))) => {}
             (None, None) => {}
         }
         parts.extend(self.area_status());
@@ -738,6 +755,7 @@ impl Viewport {
         }
         parts.extend(self.ref_status());
         parts.extend(self.cube_pick_status());
+        parts.extend(self.key_aim_prompt());
         parts.extend(self.message.clone());
         parts.extend(self.said.clone());
         (!parts.is_empty()).then(|| parts.join(" · "))
@@ -1092,6 +1110,7 @@ impl Viewport {
             faces: self.face_finishes(),
             flags: self.scene.bodies.iter().map(|b| lights::flags_of(self.doc(), &b.source.id)).collect(),
             lamps: lights::lamps(self.doc()),
+            limits: trace::limits::current(),
         };
         let more = self.trace.update(&view);
         if self.trace.take_dropped() && self.display.view_mode == ViewMode::Pathtraced {
@@ -1165,6 +1184,7 @@ impl Viewport {
         self.paint_sketch(window);
         self.paint_sketch_gizmo(window);
         self.paint_lights(accent, window);
+        self.paint_key_aim(window);
         had_backend != self.backend
     }
 
@@ -1191,7 +1211,11 @@ impl Viewport {
         cx.notify();
     }
 
+    /// An empty Err while face drags are off in Preferences, so the face only selects and nothing is said.
     fn grip_at(&self, hit: &Hit) -> Result<Grip, String> {
+        if !crate::prefs::direct_edit::face_drag() {
+            return Err(String::new());
+        }
         let Some(s) = &self.session else { return Err(i18n::t("viewport.pushNeedsDocument")) };
         let body = &self.scene.bodies[hit.body];
         let flat = drag::flat(body, hit.face, hit.normal);
@@ -1447,13 +1471,14 @@ impl Render for Viewport {
             .id("viewport")
             .size_full()
             .track_focus(&focus)
-            .when(self.sketch_typing() || self.blend_typing() || self.text_form_open(), |d| d.key_context("Input"))
+            .when(self.typing(), |d| d.key_context("Input"))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if !this.area_key(e, cx)
                     && !this.blend_key(e, cx)
                     && !this.pattern_tab(&e.keystroke, w, cx)
                     && !this.hook_key(&e.keystroke, w, cx)
                     && !this.text_key(&e.keystroke, w, cx)
+                    && !this.key_aim_key(e, cx)
                 {
                     this.sketch_key(e, cx)
                 }
@@ -1469,6 +1494,9 @@ impl Render for Viewport {
                         return;
                     }
                     if e.modifiers.alt && this.nav_down(MouseButton::Left, e) {
+                        return;
+                    }
+                    if this.key_aim_press(e.position, cx) {
                         return;
                     }
                     if !this.arrow_press(e.position, cx)
@@ -1502,7 +1530,8 @@ impl Render for Viewport {
                         cx.notify();
                         return;
                     }
-                    if this.arrow_release(cx)
+                    if this.key_aim_release(e.position, cx)
+                        || this.arrow_release(cx)
                         || this.rim_release(cx)
                         || this.light_release()
                         || this.ref_release()
@@ -1561,6 +1590,7 @@ impl Render for Viewport {
                 cx.listener(|this, e: &MouseUpEvent, _, cx| {
                     this.hurry_build();
                     this.hook_pointer(plugin_view::Pointer::Up, e.position, cx);
+                    this.key_aim_release(e.position, cx);
                     this.arrow_release(cx);
                     this.rim_release(cx);
                     this.light_release();
@@ -1574,6 +1604,7 @@ impl Render for Viewport {
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
                 this.area_grab_resume(e, cx);
                 if this.hook_pointer(plugin_view::Pointer::Move { shift: e.modifiers.shift }, e.position, cx)
+                    || this.key_aim_move(e, cx)
                     || this.arrow_move(e, cx)
                     || this.rim_move(e, cx)
                     || this.light_move(e, cx)
@@ -1641,6 +1672,7 @@ impl Render for Viewport {
                                 this.hover_again(window.mouse_position(), cx);
                             }
                             this.ref_load(cx);
+                            this.env_load(cx);
                             if !dragging {
                                 this.material_aim_clear(cx);
                             }
@@ -1685,7 +1717,7 @@ impl Render for Viewport {
             .children(pattern_popup)
             .children(text_popup)
             .children(project_chips)
-            .children(self.chip_layer(cx))
+            .children(self.chip_layer(window, cx))
             .children(self.gizmo_layer(cx))
             .children(self.sketch_gizmo_layer(cx))
             .children(self.stress_layer())

@@ -89,10 +89,12 @@ impl Look {
             && !d.zebra)
             .then(|| super::studio_look::StudioLook {
                 room: d.trace.room,
+                pano: d.trace.pano,
                 key: d.studio.key(),
                 shadows: d.studio.shadows,
                 floor: d.studio.ground == super::studio::Ground::Shadow,
                 bloom: d.trace.bloom,
+                refraction: super::refract::Refraction::Full,
             });
         let printed = if d.studio.printed && shading == Shading::Lit && faces == Faces::Solid && !d.zebra {
             d.studio.layer_height

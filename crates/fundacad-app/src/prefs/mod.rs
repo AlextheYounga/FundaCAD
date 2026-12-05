@@ -1,6 +1,7 @@
 //! Preferences: what FundaCAD 1's PreferencesDialog set that FundaCAD 2 has something behind, kept in the settings
 //! store under FundaCAD 1's names and applied the moment it changes.
 
+pub mod direct_edit;
 pub mod icons;
 pub mod mcp;
 pub mod navigation;
@@ -224,6 +225,7 @@ pub fn set_theme(cx: &mut App, f: impl FnOnce(&mut theme::Settings)) {
 /// The Preferences command and the interface size keys, which FundaCAD 1 held outside the key table.
 pub fn install(cx: &mut App) {
     navigation::apply();
+    direct_edit::apply();
     crate::viewport::dwell::apply_stored();
     icons::apply_stored();
     tangent().set();
@@ -250,12 +252,12 @@ pub fn install(cx: &mut App) {
         });
     }
     let keys = [
-        ("ctrl-=", "interface-larger"),
-        ("ctrl-+", "interface-larger"),
-        ("ctrl-shift-=", "interface-larger"),
-        ("ctrl-shift-+", "interface-larger"),
-        ("ctrl--", "interface-smaller"),
-        ("ctrl-0", "interface-reset"),
+        (crate::primary!("="), "interface-larger"),
+        (crate::primary!("+"), "interface-larger"),
+        (crate::primary!("shift-="), "interface-larger"),
+        (crate::primary!("shift-+"), "interface-larger"),
+        (crate::primary!("-"), "interface-smaller"),
+        (crate::primary!("0"), "interface-reset"),
     ];
     let pred = commands::workspace_predicate();
     cx.bind_keys(keys.map(|(k, id)| KeyBinding::new(k, Run::new(id), Some(pred))));
